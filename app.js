@@ -111,100 +111,227 @@ async function signOut() { await sb.auth.signOut(); location.hash = '#/'; locati
 
 // ---------------- Trang chủ ----------------
 let currentSubject = '';
+const LIST_COLS = 'id,title,subject,teacher_id,thumbnail_path,views,created_at,status,outline,live_url';
+const timeAgo = iso => {
+  const m = Math.round((Date.now() - new Date(iso)) / 60000);
+  return m < 60 ? `${Math.max(m, 1)} phút trước` : m < 1440 ? `${Math.round(m / 60)} giờ trước` : m < 43200 ? `${Math.round(m / 1440)} ngày trước` : fmtDate(iso);
+};
+const stars = (v, cls = '') => el('span', { class: 'stars ' + cls, title: v ? v.toFixed(1) + ' sao' : 'Chưa có đánh giá' },
+  [1, 2, 3, 4, 5].map(i => el('span', { class: i <= Math.round(v || 0) ? 'on' : '' }, '★')));
+const outlinePoints = t => String(t || '').split('\n').map(s => s.replace(/^\s*[-•*\d.)]+\s*/, '').trim()).filter(Boolean);
+
+// Tính điểm sao: trung bình theo bài, và bảng điểm người giảng
+async function loadRatings() {
+  const rows = (await sb.from('ratings').select('lecture_id,stars,user_id')).data || [];
+  const by = {};
+  rows.forEach(r => { (by[r.lecture_id] ||= { sum: 0, n: 0, mine: null }); by[r.lecture_id].sum += r.stars; by[r.lecture_id].n++; if (r.user_id === me.id) by[r.lecture_id].mine = r.stars; });
+  for (const k in by) by[k].avg = by[k].sum / by[k].n;
+  return by;
+}
+function teacherBoard(lectures, rate, ppl) {
+  const t = {};
+  lectures.filter(l => l.status === 'published' && rate[l.id]).forEach(l => {
+    const x = (t[l.teacher_id] ||= { id: l.teacher_id, avgs: [], best: null });
+    x.avgs.push(rate[l.id].avg);
+    if (!x.best || rate[l.id].avg > rate[x.best.id].avg) x.best = l;
+  });
+  return Object.values(t).map(x => ({ ...x, name: ppl[x.id]?.full_name || '?', score: x.avgs.reduce((a, b) => a + b, 0) / x.avgs.length }))
+    .sort((a, b) => b.score - a.score || b.avgs.length - a.avgs.length);
+}
+
 async function renderHome(q = '') {
   document.title = CFG.SITE_NAME;
   $('#searchInput').value = q;
-  const [lectures, prog] = await Promise.all([
-    sb.from('lectures').select('id,title,subject,teacher_id,thumbnail_path,views,created_at').order('created_at', { ascending: false }).then(check),
+  const [lectures, prog, rate, ppl] = await Promise.all([
+    sb.from('lectures').select(LIST_COLS).order('created_at', { ascending: false }).then(check),
     sb.from('progress').select('lecture_id,completed').eq('user_id', me.id).then(check),
+    loadRatings(), people(),
   ]);
-  const ppl = await people();
+  const comments = (await sb.from('comments').select('lecture_id').in('lecture_id', lectures.filter(l => l.status === 'outline').map(l => l.id))).data || [];
+  const cmtCount = {};
+  comments.forEach(c => (cmtCount[c.lecture_id] = (cmtCount[c.lecture_id] || 0) + 1));
   const doneSet = new Set(prog.filter(p => p.completed).map(p => p.lecture_id));
-  const subjects = [...new Set(lectures.map(l => l.subject))].sort((a, b) => a.localeCompare(b, 'vi'));
-  if (currentSubject && !subjects.includes(currentSubject)) currentSubject = '';
+
+  const count = {};
+  lectures.forEach(l => (count[l.subject] = (count[l.subject] || 0) + 1));
+  const subjects = Object.keys(count).sort((a, b) => a.localeCompare(b, 'vi'));
+  if (currentSubject && !count[currentSubject]) currentSubject = '';
 
   const ql = q.toLowerCase().normalize('NFC');
   const list = lectures.filter(l => (!currentSubject || l.subject === currentSubject) &&
-    (!ql || [l.title, l.subject, ppl[l.teacher_id]?.full_name].join(' ').toLowerCase().normalize('NFC').includes(ql)));
+    (!ql || [l.title, l.subject, l.outline, ppl[l.teacher_id]?.full_name].join(' ').toLowerCase().normalize('NFC').includes(ql)));
+  const live = list.filter(l => l.status === 'live');
+  const outlines = list.filter(l => l.status === 'outline');
+  const videos = list.filter(l => l.status === 'published');
 
-  const done = lectures.filter(l => doneSet.has(l.id)).length;
-  const pct = lectures.length ? Math.round(done / lectures.length * 100) : 0;
-  const bar = el('div', { class: 'bar' }, el('div', { style: `width:${pct}%` }));
+  const published = lectures.filter(l => l.status === 'published');
+  const done = published.filter(l => doneSet.has(l.id)).length;
+  const pct = published.length ? Math.round(done / published.length * 100) : 0;
+  const board = teacherBoard(lectures, rate, ppl);
+  const thumbs = await signedUrls([...live, ...videos].map(l => l.thumbnail_path));
 
-  const chips = el('div', { class: 'chips' },
-    ['', ...subjects].map(s => el('button', { class: 'chip' + (s === currentSubject ? ' active' : ''),
-      onclick: () => { currentSubject = s; renderHome(q); } }, s || 'Tất cả')));
+  // --- Thanh bên trái ---
+  const sidebar = el('aside', { class: 'sidebar' },
+    el('div', { class: 'side-title' }, 'Môn học'),
+    ['', ...subjects].map(s => el('button', { class: 'subj' + (s === currentSubject ? ' active' : ''), onclick: () => { currentSubject = s; renderHome(q); } },
+      el('span', {}, s || 'Tất cả'), el('span', { class: 'count' }, s ? count[s] : lectures.length))),
+    el('div', { class: 'side-title', style: 'margin-top:24px' }, 'Điểm người giảng'),
+    board.length ? el('ol', { class: 'board' }, board.slice(0, 10).map((t, i) => el('li', {},
+      el('span', { class: 'rank' }, i + 1),
+      el('div', { class: 'who' }, el('b', {}, t.name),
+        el('small', {}, `Bài cao nhất · ${rate[t.best.id].avg.toFixed(1)} sao`),
+        el('a', { href: '#/watch/' + t.best.id, class: 'best' }, `${t.best.subject}: ${t.best.title}`)),
+      el('div', { class: 'pts' }, el('b', {}, t.score.toFixed(1)), el('small', {}, `${t.avgs.length} bài`)))))
+      : el('p', { class: 'hint' }, 'Chưa có bài nào được chấm sao.'),
+    el('p', { class: 'hint', style: 'margin-top:12px' }, el('b', {}, 'Cách tính: '),
+      'trung bình sao của các bài người đó đã giảng. Ai cũng chấm được, chấm rồi vẫn sửa được. Góp ý và hỏi đáp không tính điểm.'));
 
-  const thumbs = await signedUrls(list.map(l => l.thumbnail_path));
-  const grid = list.length
-    ? el('div', { class: 'grid' }, list.map(l => card(l, ppl, thumbs, doneSet)))
-    : el('div', { class: 'empty' }, q ? 'Không tìm thấy bài giảng phù hợp.' : 'Chưa có bài giảng nào.',
-        isTeacher() && !q ? el('p', {}, el('a', { href: '#/upload', class: 'btn primary' }, 'Đăng bài giảng đầu tiên')) : null);
+  // --- Nội dung chính ---
+  const liveCard = l => {
+    const th = el('a', { class: 'thumb live-thumb', href: '#/watch/' + l.id }, el('span', { class: 'live-badge' }, '● ĐANG LIVE'), el('span', { class: 'play' }, '▶'));
+    if (thumbs[l.thumbnail_path]) th.style.backgroundImage = `url("${thumbs[l.thumbnail_path]}")`;
+    return el('div', { class: 'live-card' }, th, el('div', {},
+      el('a', { href: '#/watch/' + l.id }, el('h3', {}, l.title)),
+      el('p', { class: 'meta' }, [ppl[l.teacher_id]?.full_name, timeAgo(l.created_at)].filter(Boolean).join(' · ')),
+      el('span', { class: 'tag' }, l.subject),
+      l.outline && el('p', { class: 'muted', style: 'margin-top:10px' }, outlinePoints(l.outline).slice(0, 3).join('. '))));
+  };
+  const outlineCard = l => el('a', { class: 'outline-card', href: '#/watch/' + l.id },
+    el('div', { class: 'outline-box' }, el('div', { class: 'ol-head' }, '☆ ĐỀ CƯƠNG · CHỜ GÓP Ý'),
+      el('ul', {}, outlinePoints(l.outline).slice(0, 4).map(p => el('li', {}, p)))),
+    el('h3', {}, l.title),
+    el('p', { class: 'meta' }, [ppl[l.teacher_id]?.full_name, `${cmtCount[l.id] || 0} góp ý`, 'Đăng ' + timeAgo(l.created_at)].filter(Boolean).join(' · ')),
+    el('div', { class: 'actions' }, el('span', { class: 'tag' }, l.subject), el('span', { class: 'tag warn' }, 'Chưa quay')));
 
-  app.replaceChildren(...[
+  const main = el('div', { class: 'home-main' },
     el('h1', {}, q ? `Kết quả tìm “${q}”` : `Chào ${me.full_name?.split(' ').pop() || 'bạn'} 👋`),
-    q ? null : el('div', { class: 'stats' },
-      el('div', { class: 'stat' }, el('b', {}, lectures.length), el('small', {}, 'bài giảng')),
-      el('div', { class: 'stat' }, el('b', {}, subjects.length), el('small', {}, 'môn học')),
-      el('div', { class: 'stat' }, el('b', {}, `${done}/${lectures.length}`), el('small', {}, `bài đã học (${pct}%)`), bar)),
-    chips, grid].filter(Boolean));
+    !q && el('div', { class: 'stats' },
+      el('div', { class: 'stat' }, el('b', {}, published.length), el('small', {}, 'bài giảng có video')),
+      el('div', { class: 'stat' }, el('b', {}, `${done}/${published.length}`), el('small', {}, `bài đã học (${pct}%)`),
+        el('div', { class: 'bar' }, el('div', { style: `width:${pct}%` })))),
+    live.length > 0 && [el('h2', { class: 'sec' }, el('span', { class: 'dot' }), 'Đang phát trực tiếp'), ...live.map(liveCard)],
+    outlines.length > 0 && [el('h2', { class: 'sec' }, 'Đề cương đang chờ góp ý'),
+      el('p', { class: 'muted sec-sub' }, 'Người giảng đã nêu hướng đi. Góp ý trước khi họ quay thì sửa còn kịp.'),
+      el('div', { class: 'grid' }, outlines.map(outlineCard))],
+    el('h2', { class: 'sec' }, 'Bài giảng đã có video'),
+    videos.length ? el('div', { class: 'grid' }, videos.map(l => card(l, ppl, thumbs, doneSet, rate)))
+      : el('div', { class: 'empty' }, q ? 'Không tìm thấy bài giảng phù hợp.' : 'Chưa có bài giảng nào.',
+          isTeacher() && !q ? el('p', {}, el('a', { href: '#/upload', class: 'btn primary' }, 'Đăng bài giảng đầu tiên')) : null));
+
+  app.replaceChildren(el('div', { class: 'home' }, sidebar, main));
 }
 
-function card(l, ppl, thumbs, doneSet) {
+function card(l, ppl, thumbs, doneSet, rate = {}) {
   const th = el('div', { class: 'thumb' }, el('span', { class: 'play' }, '▶'), doneSet.has(l.id) && el('span', { class: 'done' }, '✓ Đã học'));
   if (thumbs[l.thumbnail_path]) th.style.backgroundImage = `url("${thumbs[l.thumbnail_path]}")`;
+  const r = rate[l.id];
   return el('a', { class: 'card', href: '#/watch/' + l.id }, th,
     el('div', { class: 'card-body' },
-      el('span', { class: 'tag' }, l.subject),
+      el('div', { class: 'row' }, el('span', { class: 'tag' }, l.subject), r && el('span', { class: 'rating-mini' }, '★ ' + r.avg.toFixed(1), el('small', {}, ` (${r.n})`))),
       el('h3', {}, l.title),
       el('p', { class: 'meta' }, [ppl[l.teacher_id]?.full_name, `${l.views} lượt xem`, fmtDate(l.created_at)].filter(Boolean).join(' · '))));
 }
 
 // ---------------- Trang xem bài giảng ----------------
+function youtubeEmbed(url) {
+  try {
+    const u = new URL(url);
+    let id = null;
+    if (/youtu\.be$/.test(u.hostname)) id = u.pathname.slice(1);
+    else if (/youtube\.com$/.test(u.hostname.replace(/^www\.|^m\./, ''))) {
+      id = u.searchParams.get('v') || (u.pathname.match(/^\/(live|embed|shorts)\/([^/?]+)/) || [])[2];
+    }
+    return id && /^[\w-]{6,}$/.test(id) ? `https://www.youtube.com/embed/${id}?autoplay=1&rel=0` : null;
+  } catch { return null; }
+}
+
 async function renderWatch(id) {
   const { data: l } = await sb.from('lectures').select('*').eq('id', id).maybeSingle();
   if (!l) { app.replaceChildren(el('div', { class: 'empty' }, 'Không tìm thấy bài giảng.')); return; }
   document.title = l.title + ' · ' + CFG.SITE_NAME;
+  const status = l.status || 'published';
 
-  const [ppl, videoUrl, posterUrl, files, prog] = await Promise.all([
-    people(), signedUrl(l.video_path), signedUrl(l.thumbnail_path),
+  const [ppl, videoUrl, posterUrl, files, prog, rate] = await Promise.all([
+    people(), status === 'published' ? signedUrl(l.video_path) : null, signedUrl(l.thumbnail_path),
     sb.from('attachments').select('*').eq('lecture_id', id).order('created_at').then(check),
     sb.from('progress').select('*').eq('lecture_id', id).eq('user_id', me.id).maybeSingle().then(r => r.data),
+    loadRatings(),
   ]);
   const canEdit = isAdmin() || (isTeacher() && l.teacher_id === me.id);
+  let media, doneBtn = null, saveProgress = async () => {};
 
-  // --- Video + tiến độ ---
-  const video = el('video', { class: 'player', controls: true, preload: 'metadata', playsinline: true, src: videoUrl, poster: posterUrl });
-  let completed = !!prog?.completed, lastSave = 0, counted = false;
-  video.addEventListener('loadedmetadata', () => {
-    if (prog?.last_position > 5 && prog.last_position < video.duration - 5) video.currentTime = prog.last_position;
-  }, { once: true });
-  video.addEventListener('play', () => { if (!counted) { counted = true; sb.rpc('add_view', { p_lecture: id }); } });
-  const saveProgress = async (force = false) => {
-    if (!force && Date.now() - lastSave < 10000) return;
-    lastSave = Date.now();
-    if (video.duration && video.currentTime / video.duration > 0.9) completed = true;
-    await sb.from('progress').upsert({ user_id: me.id, lecture_id: id, completed, last_position: video.currentTime || 0, updated_at: new Date().toISOString() });
-    doneBtn.textContent = completed ? '✓ Đã học xong' : 'Đánh dấu đã học';
-  };
-  video.addEventListener('timeupdate', () => saveProgress());
-  video.addEventListener('pause', () => saveProgress(true));
-  video.addEventListener('ended', () => { completed = true; saveProgress(true); });
+  if (status === 'published') {
+    // --- Video + tiến độ ---
+    const video = el('video', { class: 'player', controls: true, preload: 'metadata', playsinline: true, src: videoUrl, poster: posterUrl });
+    let completed = !!prog?.completed, lastSave = 0, counted = false;
+    video.addEventListener('loadedmetadata', () => {
+      if (prog?.last_position > 5 && prog.last_position < video.duration - 5) video.currentTime = prog.last_position;
+    }, { once: true });
+    video.addEventListener('play', () => { if (!counted) { counted = true; sb.rpc('add_view', { p_lecture: id }); } });
+    saveProgress = async (force = false) => {
+      if (!force && Date.now() - lastSave < 10000) return;
+      lastSave = Date.now();
+      if (video.duration && video.currentTime / video.duration > 0.9) completed = true;
+      await sb.from('progress').upsert({ user_id: me.id, lecture_id: id, completed, last_position: video.currentTime || 0, updated_at: new Date().toISOString() });
+      doneBtn.textContent = completed ? '✓ Đã học xong' : 'Đánh dấu đã học';
+    };
+    video.addEventListener('timeupdate', () => saveProgress());
+    video.addEventListener('pause', () => saveProgress(true));
+    video.addEventListener('ended', () => { completed = true; saveProgress(true); });
+    doneBtn = el('button', { class: 'btn', onclick: async () => { completed = !completed; await saveProgress(true); } },
+      completed ? '✓ Đã học xong' : 'Đánh dấu đã học');
+    media = video;
+  } else if (status === 'live') {
+    const embed = youtubeEmbed(l.live_url);
+    media = embed
+      ? el('iframe', { class: 'player', src: embed, allow: 'autoplay; encrypted-media; picture-in-picture; fullscreen', allowfullscreen: true, frameborder: 0 })
+      : el('div', { class: 'player live-box' }, el('span', { class: 'live-badge' }, '● ĐANG LIVE'),
+          el('p', {}, 'Buổi học đang diễn ra trực tiếp'),
+          l.live_url ? el('a', { class: 'btn primary', href: l.live_url, target: '_blank', rel: 'noopener' }, 'Vào xem trực tiếp ↗') : el('p', { class: 'muted' }, 'Người giảng chưa dán link phát trực tiếp.'));
+    sb.rpc('add_view', { p_lecture: id });
+  } else {
+    const pts = outlinePoints(l.outline);
+    media = el('div', { class: 'panel outline-box big' }, el('div', { class: 'ol-head' }, '☆ ĐỀ CƯƠNG · CHỜ GÓP Ý'),
+      pts.length ? el('ol', {}, pts.map(p => el('li', {}, p))) : el('p', { class: 'muted' }, 'Chưa có nội dung đề cương.'),
+      el('p', { class: 'hint' }, 'Bài này chưa quay. Hãy góp ý bên dưới để người giảng chỉnh trước khi quay.'));
+  }
 
-  const doneBtn = el('button', { class: 'btn', onclick: async () => { completed = !completed; await saveProgress(true); } },
-    completed ? '✓ Đã học xong' : 'Đánh dấu đã học');
+  // --- Chấm sao (chỉ bài đã có video) ---
+  const r = rate[id] || { avg: 0, n: 0, mine: null };
+  let ratingBox = null;
+  if (status === 'published') {
+    const pick = el('span', { class: 'stars big pick' });
+    const paint = v => pick.querySelectorAll('span').forEach((s, i) => s.classList.toggle('on', i < v));
+    [1, 2, 3, 4, 5].forEach(v => pick.append(el('span', {
+      title: v + ' sao', onmouseenter: () => paint(v), onclick: async () => {
+        const { error } = await sb.from('ratings').upsert({ lecture_id: id, user_id: me.id, stars: v, updated_at: new Date().toISOString() });
+        if (error) return toast(error.message, true);
+        toast(`Bạn đã chấm ${v} sao`); r.mine = v; renderWatch(id);
+      } }, '★')));
+    pick.onmouseleave = () => paint(r.mine || 0);
+    paint(r.mine || 0);
+    ratingBox = el('div', { class: 'panel rating-panel' },
+      el('div', {}, el('b', { class: 'big-num' }, r.n ? r.avg.toFixed(1) : '–'), stars(r.avg), el('small', { class: 'muted' }, ` ${r.n} lượt chấm`)),
+      el('div', {}, el('small', { class: 'muted' }, r.mine ? 'Bạn đã chấm (bấm để sửa):' : 'Chấm sao bài này:'), pick));
+  }
 
   const teacher = ppl[l.teacher_id];
+  const statusTag = status === 'live' ? el('span', { class: 'tag live' }, '● Đang live') : status === 'outline' ? el('span', { class: 'tag warn' }, 'Chưa quay') : null;
   const main = el('div', {},
-    video,
+    media,
     el('h1', {}, l.title),
     el('div', { class: 'row' },
-      el('p', { class: 'meta' }, el('span', { class: 'tag' }, l.subject), '  ',
-        [teacher?.full_name, `${l.views} lượt xem`, fmtDate(l.created_at)].filter(Boolean).join(' · ')),
+      el('p', { class: 'meta' }, el('span', { class: 'tag' }, l.subject), ' ', statusTag, '  ',
+        [teacher?.full_name, status === 'outline' ? 'Đăng ' + timeAgo(l.created_at) : `${l.views} lượt xem`, status === 'outline' ? null : fmtDate(l.created_at)].filter(Boolean).join(' · ')),
       el('div', { class: 'actions' }, doneBtn,
+        canEdit && status === 'outline' && el('a', { class: 'btn primary', href: `#/edit/${id}/published` }, '🎬 Đã quay xong, tải video'),
+        canEdit && status === 'live' && el('a', { class: 'btn primary', href: `#/edit/${id}/published` }, '■ Kết thúc live, tải bản ghi'),
         canEdit && el('a', { class: 'btn', href: '#/edit/' + id }, '✎ Sửa'),
         canEdit && el('button', { class: 'btn danger', onclick: () => deleteLecture(l, files) }, 'Xoá'))),
+    ratingBox,
     l.description && el('div', { class: 'panel desc' }, l.description),
+    status === 'live' && l.outline && el('div', { class: 'panel' }, el('h2', { style: 'margin-top:0' }, 'Nội dung buổi live'),
+      el('ul', {}, outlinePoints(l.outline).map(p => el('li', {}, p)))),
     files.length > 0 && el('div', { class: 'panel' }, el('h2', { style: 'margin-top:0' }, '📎 Tài liệu'),
       el('div', { class: 'files' }, files.map(f => el('a', { href: '#', onclick: async e => {
         e.preventDefault();
@@ -218,18 +345,19 @@ async function renderWatch(id) {
   app.replaceChildren(el('div', { class: 'watch' }, main, side));
   window.addEventListener('hashchange', () => saveProgress(true), { once: true });
 
-  renderQuiz(id, $('#quiz'), canEdit);
-  renderComments(id, $('#comments'), ppl);
+  if (status === 'published') renderQuiz(id, $('#quiz'), canEdit);
+  renderComments(id, $('#comments'), ppl, status === 'outline' ? '💡 Góp ý cho đề cương' : '💬 Hỏi đáp',
+    status === 'outline' ? 'Bạn muốn người giảng thêm, bớt hay sửa ý nào?' : 'Đặt câu hỏi hoặc bình luận...');
 
   const [others, prog2] = await Promise.all([
-    sb.from('lectures').select('id,title,subject,teacher_id,thumbnail_path,views,created_at').neq('id', id).order('created_at', { ascending: false }).limit(30).then(check),
+    sb.from('lectures').select(LIST_COLS).neq('id', id).eq('status', 'published').order('created_at', { ascending: false }).limit(30).then(check),
     sb.from('progress').select('lecture_id,completed').eq('user_id', me.id).then(check),
   ]);
   others.sort((a, b) => (b.subject === l.subject) - (a.subject === l.subject));
   const shown = others.slice(0, 10);
   const thumbs = await signedUrls(shown.map(o => o.thumbnail_path));
   const doneSet = new Set(prog2.filter(p => p.completed).map(p => p.lecture_id));
-  side.append(...shown.map(o => card(o, ppl, thumbs, doneSet)));
+  side.append(...shown.map(o => card(o, ppl, thumbs, doneSet, rate)));
 }
 
 async function deleteLecture(l, files) {
@@ -286,9 +414,9 @@ async function renderQuiz(lectureId, box, canEdit) {
 }
 
 // --- Bình luận ---
-async function renderComments(lectureId, box, ppl) {
+async function renderComments(lectureId, box, ppl, title = '💬 Hỏi đáp', ph = 'Đặt câu hỏi hoặc bình luận...') {
   const list = check(await sb.from('comments').select('*').eq('lecture_id', lectureId).order('created_at'));
-  const ta = el('textarea', { class: 'input', placeholder: 'Đặt câu hỏi hoặc bình luận...', rows: 3, maxlength: 2000 });
+  const ta = el('textarea', { class: 'input', placeholder: ph, rows: 3, maxlength: 2000 });
   const send = el('button', { class: 'btn primary', style: 'margin-top:8px', onclick: async () => {
     const content = ta.value.trim();
     if (!content) return;
@@ -296,10 +424,10 @@ async function renderComments(lectureId, box, ppl) {
     const { error } = await sb.from('comments').insert({ lecture_id: lectureId, user_id: me.id, content });
     send.disabled = false;
     if (error) return toast(error.message, true);
-    renderComments(lectureId, box, ppl);
+    renderComments(lectureId, box, ppl, title, ph);
   } }, 'Gửi');
   box.replaceChildren(el('div', { class: 'panel' },
-    el('h2', { style: 'margin-top:0' }, `💬 Hỏi đáp (${list.length})`),
+    el('h2', { style: 'margin-top:0' }, `${title} (${list.length})`),
     el('div', {}, list.map(c => {
       const p = ppl[c.user_id] || {};
       const canDel = c.user_id === me.id || isTeacher();
@@ -311,7 +439,7 @@ async function renderComments(lectureId, box, ppl) {
         canDel && el('button', { class: 'btn ghost small', title: 'Xoá', onclick: async () => {
           if (!confirm('Xoá bình luận này?')) return;
           await sb.from('comments').delete().eq('id', c.id);
-          renderComments(lectureId, box, ppl);
+          renderComments(lectureId, box, ppl, title, ph);
         } }, '✕'));
     })),
     ta, send));
@@ -340,7 +468,7 @@ function uploadVideo(file, path, onProgress) {
   });
 }
 
-async function renderEditor(id) {
+async function renderEditor(id, forceType) {
   if (!isTeacher()) { location.hash = '#/'; return; }
   let l = null, oldFiles = [], quiz = [];
   if (id) {
@@ -362,9 +490,15 @@ async function renderEditor(id) {
     files: el('input', { type: 'file', multiple: true }),
   };
   f.desc.value = l?.description || '';
+  let type = forceType || l?.status || 'published';
+  f.type = el('div', { class: 'type-pick' }, [['published', '🎬 Bài giảng có video'], ['outline', '☆ Đề cương chờ góp ý'], ['live', '● Phát trực tiếp']]
+    .map(([v, t]) => el('label', {}, el('input', { type: 'radio', name: 'ltype', value: v, checked: v === type, onchange: () => { type = v; applyType(); } }), el('span', {}, t))));
+  f.outline = el('textarea', { placeholder: 'Mỗi dòng một ý. VD:\nBắt đầu từ sơ đồ Wiggers\nGiải thích van đóng mở theo chênh áp' });
+  f.outline.value = l?.outline || '';
+  f.live = el('input', { type: 'text', value: l?.live_url || '', placeholder: 'https://www.youtube.com/live/... hoặc link Google Meet' });
 
   // Khu chọn video
-  const drop = el('div', { class: 'drop' }, l ? 'Đã có video. Bấm hoặc kéo thả để thay video mới.' : 'Bấm hoặc kéo thả video vào đây', el('br'),
+  const drop = el('div', { class: 'drop' }, l?.video_path ? 'Đã có video. Bấm hoặc kéo thả để thay video mới.' : 'Bấm hoặc kéo thả video vào đây', el('br'),
     el('small', {}, `MP4, WebM, MOV · tối đa ${CFG.MAX_VIDEO_MB} MB`));
   let videoFile = null;
   const pickVideo = file => {
@@ -419,21 +553,34 @@ async function renderEditor(id) {
   const submit = el('button', { class: 'btn primary', type: 'submit' }, id ? 'Lưu thay đổi' : 'Đăng bài giảng');
   const setMsg = (t, cls = '') => { msg.className = 'msg ' + cls; msg.textContent = t; };
 
+  const sec = (types, ...kids) => el('div', { 'data-types': types }, ...kids);
   const form = el('form', { class: 'form' },
+    el('label', {}, 'Loại bài'), f.type,
     el('label', {}, 'Tiêu đề *'), f.title,
     el('label', {}, 'Môn học'), f.subject, el('datalist', { id: 'subjList' }, subjects.map(s => el('option', { value: s }))),
     el('label', {}, 'Mô tả'), f.desc,
-    el('label', {}, id ? 'Video' : 'Video *'), drop, f.video,
+    sec('outline live', el('label', {}, 'Đề cương (mỗi dòng một ý)'), f.outline,
+      el('div', { class: 'hint' }, 'Học viên sẽ đọc và góp ý trước khi bạn quay.')),
+    sec('live', el('label', {}, 'Link phát trực tiếp *'), f.live,
+      el('div', { class: 'hint' }, 'Live trên YouTube (chọn chế độ "Không công khai") rồi dán link vào đây, video sẽ hiện ngay trên trang. Link Google Meet hoặc Zoom thì học viên bấm nút để vào.')),
+    sec('published', el('label', {}, l?.video_path ? 'Video' : 'Video *'), drop, f.video),
     el('label', {}, 'Ảnh bìa (không bắt buộc)'), f.thumb,
     el('label', {}, 'Tài liệu đính kèm (PDF, slide, Word...)'), oldList, f.files,
     el('div', { class: 'hint' }, `Mỗi tệp tối đa ${CFG.MAX_FILE_MB} MB.`),
-    el('label', {}, 'Câu hỏi trắc nghiệm'), qBox,
-    el('button', { type: 'button', class: 'btn', onclick: () => addQ() }, '+ Thêm câu hỏi'),
+    sec('published', el('label', {}, 'Câu hỏi trắc nghiệm'), qBox,
+      el('button', { type: 'button', class: 'btn', onclick: () => addQ() }, '+ Thêm câu hỏi')),
     bar, msg, el('p', {}, submit));
+  function applyType() {
+    form.querySelectorAll('[data-types]').forEach(d => (d.hidden = !d.dataset.types.split(' ').includes(type)));
+    submit.textContent = id ? 'Lưu thay đổi' : type === 'outline' ? 'Đăng đề cương' : type === 'live' ? 'Bắt đầu phát trực tiếp' : 'Đăng bài giảng';
+  }
+  applyType();
 
   form.onsubmit = async e => {
     e.preventDefault();
-    if (!id && !videoFile) return setMsg('Vui lòng chọn video.', 'err');
+    if (type === 'published' && !videoFile && !l?.video_path) return setMsg('Vui lòng chọn video.', 'err');
+    if (type === 'live' && !/^https?:\/\//.test(f.live.value.trim())) return setMsg('Vui lòng dán link phát trực tiếp (bắt đầu bằng https://).', 'err');
+    if (type === 'outline' && !f.outline.value.trim()) return setMsg('Vui lòng viết đề cương.', 'err');
     const qz = readQuiz();
     const bad = qz.findIndex(q => q.options.length < 2 || q.correct < 0);
     if (bad >= 0) return setMsg(`Câu hỏi ${bad + 1} cần ít nhất 2 phương án và 1 đáp án đúng.`, 'err');
@@ -444,7 +591,7 @@ async function renderEditor(id) {
     const uploaded = [];
     try {
       let video_path = l?.video_path, thumbnail_path = l?.thumbnail_path;
-      if (videoFile) {
+      if (videoFile && type === 'published') {
         bar.hidden = false;
         const p = await uploadVideo(videoFile, newPath(videoFile), r => {
           bar.firstChild.style.width = Math.round(r * 100) + '%';
@@ -458,7 +605,8 @@ async function renderEditor(id) {
         check(await sb.storage.from(BUCKET).upload(p, f.thumb.files[0], { contentType: f.thumb.files[0].type }));
         uploaded.push(p); thumbnail_path = p;
       }
-      const row = { title: f.title.value.trim(), subject: f.subject.value.trim() || 'Khác', description: f.desc.value, video_path, thumbnail_path };
+      const row = { title: f.title.value.trim(), subject: f.subject.value.trim() || 'Khác', description: f.desc.value, video_path, thumbnail_path,
+        status: type, outline: f.outline.value, live_url: type === 'live' ? f.live.value.trim() : null };
       let lectureId = id;
       if (id) check(await sb.from('lectures').update(row).eq('id', id));
       else lectureId = check(await sb.from('lectures').insert({ ...row, teacher_id: me.id }).select('id').single()).id;
@@ -474,10 +622,10 @@ async function renderEditor(id) {
         check(await sb.from('attachments').delete().in('id', removeFiles.map(x => x.id)));
         await sb.storage.from(BUCKET).remove(removeFiles.map(x => x.path));
       }
-      check(await sb.rpc('save_quiz', { p_lecture: lectureId, p_questions: qz }));
+      if (type === 'published') check(await sb.rpc('save_quiz', { p_lecture: lectureId, p_questions: qz }));
       // Xoá tệp cũ đã được thay
       const stale = [];
-      if (l && videoFile && l.video_path) stale.push(l.video_path);
+      if (l && videoFile && type === 'published' && l.video_path) stale.push(l.video_path);
       if (l && f.thumb.files[0] && l.thumbnail_path) stale.push(l.thumbnail_path);
       if (stale.length) await sb.storage.from(BUCKET).remove(stale);
 
@@ -491,7 +639,7 @@ async function renderEditor(id) {
     }
   };
 
-  app.replaceChildren(el('h1', {}, id ? 'Sửa bài giảng' : 'Đăng bài giảng mới'), form);
+  app.replaceChildren(el('h1', {}, forceType === 'published' && l?.status !== 'published' ? 'Tải video lên cho bài này' : id ? 'Sửa bài giảng' : 'Đăng bài mới'), form);
 }
 
 // ---------------- Quản trị ----------------
@@ -501,7 +649,7 @@ async function renderAdmin(tab = 'pending') {
   const users = check(await sb.from('profiles').select('*').order('created_at', { ascending: false }));
   const [{ data: prog }, { count: lectureCount }] = await Promise.all([
     sb.from('progress').select('user_id').eq('completed', true),
-    sb.from('lectures').select('id', { count: 'exact', head: true }),
+    sb.from('lectures').select('id', { count: 'exact', head: true }).eq('status', 'published'),
   ]);
   const doneBy = {};
   (prog || []).forEach(p => (doneBy[p.user_id] = (doneBy[p.user_id] || 0) + 1));
@@ -545,7 +693,7 @@ async function renderAdmin(tab = 'pending') {
 async function renderMe() {
   document.title = 'Tài khoản · ' + CFG.SITE_NAME;
   const [lectures, prog, attempts] = await Promise.all([
-    sb.from('lectures').select('id,title,subject').order('created_at', { ascending: false }).then(check),
+    sb.from('lectures').select('id,title,subject').eq('status', 'published').order('created_at', { ascending: false }).then(check),
     sb.from('progress').select('*').eq('user_id', me.id).then(check),
     sb.from('quiz_attempts').select('*').eq('user_id', me.id).order('created_at', { ascending: false }).then(check),
   ]);
@@ -577,7 +725,7 @@ async function route() {
   try {
     if (page === 'watch' && arg) await renderWatch(arg);
     else if (page === 'upload') await renderEditor(null);
-    else if (page === 'edit' && arg) await renderEditor(arg);
+    else if (page === 'edit' && arg) await renderEditor(arg, location.hash.split('/')[3]);
     else if (page === 'admin') await renderAdmin(arg || 'pending');
     else if (page === 'me') await renderMe();
     else await renderHome(page === 'search' ? decodeURIComponent(arg || '') : '');
@@ -591,8 +739,9 @@ async function route() {
 async function loadMe(session) {
   if (!session) { me = null; return; }
   for (let i = 0; i < 5; i++) { // hồ sơ được tạo ngay khi đăng nhập lần đầu, đợi một chút nếu chưa có
-    const { data } = await sb.from('profiles').select('*').eq('id', session.user.id).maybeSingle();
+    const { data, error } = await sb.from('profiles').select('*').eq('id', session.user.id).maybeSingle();
     if (data) { me = data; return; }
+    if (error) console.error('Không đọc được hồ sơ:', error.message);
     await new Promise(r => setTimeout(r, 600));
   }
   me = { id: session.user.id, email: session.user.email, role: 'pending' };
