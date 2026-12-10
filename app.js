@@ -67,7 +67,13 @@ async function people() {
 function renderNav() {
   $('#topbar').hidden = !me || !['student', 'teacher', 'admin'].includes(me.role);
   const nav = $('#nav');
+  const page = location.hash.split('/')[1] || '';
+  const link = (href, text, keys) => el('a', { href, class: 'navlink' + (keys.includes(page) ? ' active' : '') }, text);
   nav.replaceChildren(
+    link('#/', '🏠 Bài giảng', ['', 'watch', 'search']),
+    link('#/exam', '📝 Thi thử', ['exam']),
+    link('#/atlas', '🖼 Atlas', ['atlas', 'atlas-edit']),
+    link('#/cases', '🩺 Ca lâm sàng', ['cases', 'case', 'case-edit']),
     isTeacher() && el('a', { href: '#/upload', class: 'btn primary' }, '＋ Đăng bài'),
     isAdmin() && el('a', { href: '#/admin', class: 'btn', id: 'adminBtn' }, '⚙ Quản trị'),
     me && el('a', { href: '#/me', title: me.full_name || me.email }, avatar(me)),
@@ -717,6 +723,424 @@ async function renderMe() {
         el('td', {}, best[l.id] ? `${best[l.id].score}/${best[l.id].total}` : '—'))))));
 }
 
+// =============================================================
+// CẬP NHẬT 3: THI THỬ · ATLAS HÌNH ẢNH · CA LÂM SÀNG
+// =============================================================
+const shuffle = a => { a = [...a]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const mmss = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+const canEditRow = r => isAdmin() || (isTeacher() && r.teacher_id === me.id);
+const pageHead = (title, sub, ...actions) => el('div', { class: 'row page-head' },
+  el('div', {}, el('h1', { style: 'margin:0' }, title), sub && el('p', { class: 'muted', style: 'margin:4px 0 0' }, sub)),
+  el('div', { class: 'actions' }, actions));
+
+// ---------------- THI THỬ ----------------
+let examTimer = null;
+async function renderExam() {
+  clearInterval(examTimer);
+  document.title = 'Thi thử · ' + CFG.SITE_NAME;
+  const [qs, history] = await Promise.all([
+    sb.from('questions').select('id,question,options,lecture_id,lectures!inner(title,subject,status)').eq('lectures.status', 'published').then(check),
+    sb.from('exam_results').select('*').eq('user_id', me.id).order('created_at', { ascending: false }).limit(10).then(check),
+  ]);
+  const bySubj = {};
+  qs.forEach(q => (bySubj[q.lectures.subject] ||= []).push(q));
+  const subjects = Object.keys(bySubj).sort((a, b) => a.localeCompare(b, 'vi'));
+
+  if (!qs.length) {
+    app.replaceChildren(pageHead('📝 Thi thử', 'Đề thi được trộn từ câu trắc nghiệm của các bài giảng.'),
+      el('div', { class: 'empty' }, 'Chưa có câu trắc nghiệm nào. Giảng viên thêm câu hỏi khi đăng bài giảng có video.'));
+    return;
+  }
+  const checks = subjects.map(s => el('label', { class: 'check' }, el('input', { type: 'checkbox', value: s, checked: true }), `${s} (${bySubj[s].length})`));
+  const nInput = el('input', { class: 'input', type: 'number', min: 1, max: qs.length, value: Math.min(20, qs.length), style: 'width:110px' });
+  const tInput = el('input', { class: 'input', type: 'number', min: 1, max: 300, value: Math.max(5, Math.round(Math.min(20, qs.length) * 1.5)), style: 'width:110px' });
+  nInput.oninput = () => (tInput.value = Math.max(5, Math.round(Number(nInput.value || 1) * 1.5)));
+
+  app.replaceChildren(
+    pageHead('📝 Thi thử', `Ngân hàng có ${qs.length} câu hỏi từ các bài giảng. Chọn môn, số câu và thời gian rồi bắt đầu.`),
+    el('div', { class: 'panel form', style: 'max-width:none' },
+      el('label', {}, 'Môn thi'), el('div', { class: 'checks' }, checks),
+      el('div', { class: 'row', style: 'justify-content:flex-start;gap:24px' },
+        el('div', {}, el('label', {}, 'Số câu'), nInput),
+        el('div', {}, el('label', {}, 'Thời gian (phút)'), tInput)),
+      el('p', {}, el('button', { class: 'btn primary', onclick: () => {
+        const picked = checks.map(c => c.firstChild).filter(c => c.checked).map(c => c.value);
+        if (!picked.length) return toast('Hãy chọn ít nhất 1 môn', true);
+        const pool = picked.flatMap(s => bySubj[s]);
+        const n = Math.max(1, Math.min(Number(nInput.value) || 1, pool.length));
+        runExam(shuffle(pool).slice(0, n), Math.max(1, Number(tInput.value) || 1) * 60, picked.length === subjects.length ? 'Tất cả' : picked.join(', '));
+      } }, '▶ Bắt đầu làm bài'))),
+    el('h2', {}, 'Lịch sử thi của bạn'),
+    history.length ? el('div', { class: 'table-wrap' }, el('table', {},
+      el('tr', {}, el('th', {}, 'Thời gian'), el('th', {}, 'Môn'), el('th', {}, 'Điểm'), el('th', {}, 'Làm trong')),
+      history.map(h => el('tr', {}, el('td', {}, fmtTime(h.created_at)), el('td', {}, h.subjects),
+        el('td', {}, el('b', {}, `${h.score}/${h.total}`), ` (${Math.round(h.score / h.total * 100)}%)`), el('td', {}, mmss(h.seconds))))))
+      : el('p', { class: 'muted' }, 'Bạn chưa thi lần nào.'));
+}
+
+function runExam(list, limit, subjLabel) {
+  const started = Date.now();
+  let submitted = false;
+  const timerEl = el('b', { class: 'timer' }, mmss(limit));
+  const answeredEl = el('span', {}, `0/${list.length} câu đã làm`);
+  const navBtns = list.map((q, i) => el('button', { type: 'button', class: 'qnav', onclick: () => document.getElementById('eq' + i).scrollIntoView({ behavior: 'smooth', block: 'center' }) }, i + 1));
+  const form = el('form', {}, list.map((q, i) => el('div', { class: 'q panel', id: 'eq' + i, 'data-id': q.id },
+    el('div', { class: 'title' }, `Câu ${i + 1}. ${q.question}`),
+    el('small', { class: 'muted' }, q.lectures.subject),
+    q.options.map((o, j) => el('label', { class: 'opt' }, el('input', { type: 'radio', name: q.id, value: j, onchange: () => {
+      navBtns[i].classList.add('done');
+      answeredEl.textContent = `${form.querySelectorAll('input:checked').length}/${list.length} câu đã làm`;
+    } }), el('span', {}, o))))));
+  const submitBtn = el('button', { class: 'btn primary', type: 'button', onclick: () => finish(false) }, 'Nộp bài');
+
+  async function finish(auto) {
+    if (submitted) return;
+    const left = list.length - form.querySelectorAll('input:checked').length;
+    if (!auto && left && !confirm(`Còn ${left} câu chưa làm. Nộp bài luôn?`)) return;
+    submitted = true; clearInterval(examTimer); submitBtn.disabled = true;
+    const answers = {};
+    list.forEach(q => { const c = form.querySelector(`input[name="${q.id}"]:checked`); if (c) answers[q.id] = Number(c.value); });
+    const secs = Math.min(limit, Math.round((Date.now() - started) / 1000));
+    const { data, error } = await sb.rpc('grade_exam', { p_ids: list.map(q => q.id), p_answers: answers, p_seconds: secs, p_subjects: subjLabel });
+    if (error) { submitted = false; submitBtn.disabled = false; return toast(error.message, true); }
+    form.querySelectorAll('input').forEach(i => (i.disabled = true));
+    list.forEach((q, i) => {
+      const div = document.getElementById('eq' + i), correct = data.correct[q.id], pick = answers[q.id];
+      div.querySelectorAll('.opt').forEach((opt, j) => { opt.classList.toggle('right', j === correct); opt.classList.toggle('wrong', j === pick && j !== correct); });
+      navBtns[i].className = 'qnav ' + (pick === correct ? 'ok' : 'bad');
+      if (pick !== correct) div.append(el('p', { class: 'hint' }, pick == null ? 'Bạn bỏ trống câu này. ' : '', 'Ôn lại: ', el('a', { href: '#/watch/' + q.lecture_id, class: 'link' }, q.lectures.title)));
+    });
+    const pct = Math.round(data.score / data.total * 100);
+    bar.replaceChildren(el('div', { class: 'exam-result' },
+      el('b', { class: 'big-num' }, `${data.score}/${data.total}`), el('span', {}, ` câu đúng · ${pct}% · làm trong ${mmss(secs)} ${auto ? '(hết giờ, tự nộp)' : ''}`)),
+      el('div', { class: 'actions' }, el('a', { class: 'btn primary', href: '#/exam', onclick: () => setTimeout(renderExam) }, 'Thi đề khác')));
+    toast(pct >= 80 ? 'Xuất sắc! 🎉' : pct >= 50 ? 'Đạt yêu cầu 👍' : 'Cần ôn thêm nhé 💪');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  const bar = el('div', { class: 'exam-bar' }, el('div', {}, '⏱ ', timerEl, ' · ', answeredEl), submitBtn);
+  app.replaceChildren(pageHead('📝 Đang thi thử', `${subjLabel} · ${list.length} câu · ${Math.round(limit / 60)} phút`),
+    bar, el('div', { class: 'qnavs' }, navBtns), form, el('p', { style: 'text-align:center' }, el('button', { class: 'btn primary', type: 'button', onclick: () => finish(false) }, 'Nộp bài')));
+  clearInterval(examTimer);
+  examTimer = setInterval(() => {
+    if (!document.body.contains(timerEl)) return clearInterval(examTimer);
+    const left = limit - Math.round((Date.now() - started) / 1000);
+    timerEl.textContent = mmss(Math.max(0, left));
+    timerEl.classList.toggle('warn', left <= 60);
+    if (left <= 0) finish(true);
+  }, 1000);
+}
+
+// ---------------- ATLAS HÌNH ẢNH ----------------
+const ATLAS_CATS = ['Giải phẫu', 'Mô học', 'X-quang', 'CT / MRI', 'Siêu âm', 'Giải phẫu bệnh', 'Khác'];
+let atlasCat = '';
+async function renderAtlas(q = '') {
+  document.title = 'Atlas · ' + CFG.SITE_NAME;
+  const items = check(await sb.from('atlas_images').select('id,title,subject,category,image_path,annotations,created_at').order('created_at', { ascending: false }));
+  const ql = q.toLowerCase();
+  const list = items.filter(a => (!atlasCat || a.category === atlasCat) && (!ql || [a.title, a.subject, ...a.annotations.map(x => x.label)].join(' ').toLowerCase().includes(ql)));
+  const urls = await signedUrls(list.map(a => a.image_path));
+  const search = el('input', { class: 'input', type: 'search', placeholder: 'Tìm ảnh hoặc tên chi tiết...', value: q, style: 'max-width:320px' });
+  search.onkeydown = e => { if (e.key === 'Enter') renderAtlas(search.value.trim()); };
+  app.replaceChildren(
+    pageHead('🖼 Atlas hình ảnh', 'Ảnh giải phẫu, mô học, X-quang... có ghi chú chỉ vào từng chi tiết.', search,
+      isTeacher() && el('a', { class: 'btn primary', href: '#/atlas-edit' }, '＋ Thêm ảnh')),
+    el('div', { class: 'chips', style: 'margin-top:16px' }, ['', ...ATLAS_CATS].map(c => el('button', { class: 'chip' + (c === atlasCat ? ' active' : ''),
+      onclick: () => { atlasCat = c; renderAtlas(q); } }, c || 'Tất cả', c && ` (${items.filter(a => a.category === c).length})`))),
+    list.length ? el('div', { class: 'grid' }, list.map(a => el('a', { class: 'card', href: '#/atlas/' + a.id },
+      el('div', { class: 'thumb atlas-thumb', style: urls[a.image_path] ? `background-image:url("${urls[a.image_path]}")` : '' }),
+      el('div', { class: 'card-body' }, el('div', { class: 'row' }, el('span', { class: 'tag' }, a.category), el('small', { class: 'muted' }, `${a.annotations.length} chú thích`)),
+        el('h3', {}, a.title), el('p', { class: 'meta' }, a.subject)))))
+      : el('div', { class: 'empty' }, 'Chưa có ảnh nào' + (atlasCat ? ` trong mục ${atlasCat}` : '') + '.'));
+}
+
+function pinLayer(img, pins, opts = {}) {
+  const wrap = el('div', { class: 'atlas-wrap' }, img);
+  const layer = el('div', { class: 'pins' });
+  pins.forEach((p, i) => {
+    const pin = el('button', { type: 'button', class: 'pin', style: `left:${p.x}%;top:${p.y}%`, title: opts.quiz ? 'Bấm để xem' : p.label,
+      onclick: e => { e.stopPropagation(); opts.onPin?.(i, pin); } }, i + 1);
+    if (opts.labels && !opts.quiz) pin.append(el('span', { class: 'pin-label' + (p.x > 60 ? ' left' : '') }, p.label));
+    layer.append(pin);
+  });
+  wrap.append(layer);
+  return wrap;
+}
+
+async function renderAtlasView(id) {
+  const a = (await sb.from('atlas_images').select('*').eq('id', id).maybeSingle()).data;
+  if (!a) return app.replaceChildren(el('div', { class: 'empty' }, 'Không tìm thấy ảnh.'));
+  document.title = a.title + ' · Atlas';
+  const [url, ppl] = await Promise.all([signedUrl(a.image_path), people()]);
+  let mode = 'labels';
+  const box = el('div'), listBox = el('div');
+  const draw = () => {
+    const quiz = mode === 'quiz';
+    let revealed = 0;
+    const items = a.annotations.map((p, i) => el('li', { 'data-i': i, class: quiz ? 'hidden-label' : '', onclick: () => highlight(i) },
+      el('span', { class: 'num' }, i + 1), el('div', {}, el('b', {}, quiz ? '???' : p.label), !quiz && p.note && el('small', { class: 'muted' }, p.note))));
+    const highlight = i => {
+      box.querySelectorAll('.pin').forEach((x, j) => x.classList.toggle('active', j === i));
+      items.forEach((x, j) => x.classList.toggle('active', j === i));
+      if (quiz && items[i].classList.contains('hidden-label')) {
+        items[i].classList.remove('hidden-label'); revealed++;
+        items[i].querySelector('b').textContent = a.annotations[i].label;
+        if (a.annotations[i].note) items[i].lastChild.append(el('small', { class: 'muted' }, a.annotations[i].note));
+        score.textContent = `Đã xem ${revealed}/${a.annotations.length}`;
+      }
+    };
+    const score = el('small', { class: 'muted' }, quiz ? `Nhìn số trên ảnh, tự nhớ tên rồi bấm để kiểm tra. Đã xem 0/${a.annotations.length}` : '');
+    box.replaceChildren(pinLayer(el('img', { src: url, alt: a.title, class: 'atlas-img' }), a.annotations, { labels: showLabels.checked, quiz, onPin: highlight }));
+    listBox.replaceChildren(el('div', { class: 'panel' }, el('h2', { style: 'margin-top:0' }, `Chú thích (${a.annotations.length})`), score,
+      el('ol', { class: 'legend' }, items)));
+  };
+  const showLabels = el('input', { type: 'checkbox', checked: true, onchange: () => draw() });
+  const modeBtns = [['labels', '👁 Xem chú thích'], ['quiz', '🧠 Tự kiểm tra']].map(([m, t]) =>
+    el('button', { class: 'btn' + (m === mode ? ' primary' : ''), onclick: e => { mode = m; modeBtns.forEach(b => b.classList.toggle('primary', b === e.currentTarget)); draw(); } }, t));
+  app.replaceChildren(
+    el('p', {}, el('a', { href: '#/atlas', class: 'muted' }, '← Atlas')),
+    el('div', { class: 'watch' },
+      el('div', {},
+        el('div', { class: 'row', style: 'margin-bottom:10px' }, el('div', { class: 'actions' }, modeBtns),
+          el('label', { class: 'check' }, showLabels, 'Hiện nhãn trên ảnh')),
+        box,
+        el('h1', {}, a.title),
+        el('div', { class: 'row' }, el('p', { class: 'meta' }, el('span', { class: 'tag' }, a.category), ' ', [a.subject, ppl[a.teacher_id]?.full_name, fmtDate(a.created_at)].filter(Boolean).join(' · ')),
+          canEditRow(a) && el('div', { class: 'actions' }, el('a', { class: 'btn', href: '#/atlas-edit/' + id }, '✎ Sửa'),
+            el('button', { class: 'btn danger', onclick: async () => {
+              if (!confirm('Xoá ảnh này?')) return;
+              const { error } = await sb.from('atlas_images').delete().eq('id', id);
+              if (error) return toast(error.message, true);
+              await sb.storage.from(BUCKET).remove([a.image_path]); toast('Đã xoá'); location.hash = '#/atlas';
+            } }, 'Xoá'))),
+        a.description && el('div', { class: 'panel desc' }, a.description)),
+      el('aside', { class: 'side' }, listBox)));
+  draw();
+}
+
+async function renderAtlasEdit(id) {
+  if (!isTeacher()) { location.hash = '#/atlas'; return; }
+  let a = null;
+  if (id) {
+    a = (await sb.from('atlas_images').select('*').eq('id', id).maybeSingle()).data;
+    if (!a || !canEditRow(a)) return app.replaceChildren(el('div', { class: 'empty' }, 'Bạn không có quyền sửa ảnh này.'));
+  }
+  let pins = a ? a.annotations.map(p => ({ ...p })) : [];
+  let imgUrl = a ? await signedUrl(a.image_path) : null, imgFile = null;
+  const f = {
+    title: el('input', { type: 'text', value: a?.title || '', placeholder: 'VD: Tim - mặt trước' }),
+    subject: el('input', { type: 'text', value: a?.subject || '', placeholder: 'VD: Giải phẫu' }),
+    category: el('select', {}, ATLAS_CATS.map(c => el('option', { value: c, selected: (a?.category || 'Giải phẫu') === c }, c))),
+    desc: el('textarea', { placeholder: 'Mô tả, nguồn ảnh...' }),
+    file: el('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp' }),
+  };
+  f.desc.value = a?.description || '';
+  const stage = el('div'), rows = el('div');
+  const draw = () => {
+    if (!imgUrl) { stage.replaceChildren(el('div', { class: 'drop' }, 'Chọn ảnh ở trên để bắt đầu chấm chú thích.')); rows.replaceChildren(); return; }
+    const img = el('img', { src: imgUrl, class: 'atlas-img', alt: '' });
+    const wrap = pinLayer(img, pins, { labels: true, onPin: i => rows.querySelectorAll('input.lbl')[i]?.focus() });
+    wrap.classList.add('editing');
+    wrap.onclick = e => {
+      const r = img.getBoundingClientRect();
+      const x = +((e.clientX - r.left) / r.width * 100).toFixed(2), y = +((e.clientY - r.top) / r.height * 100).toFixed(2);
+      if (x < 0 || x > 100 || y < 0 || y > 100) return;
+      pins.push({ x, y, label: '', note: '' }); draw();
+      setTimeout(() => [...rows.querySelectorAll('input.lbl')].pop()?.focus());
+    };
+    stage.replaceChildren(el('p', { class: 'hint' }, '👆 Bấm vào chỗ cần chú thích trên ảnh để cắm ghim, rồi gõ tên chi tiết ở danh sách bên dưới.'), wrap);
+    rows.replaceChildren(...pins.map((p, i) => el('div', { class: 'optrow' },
+      el('span', { class: 'num' }, i + 1),
+      el('input', { type: 'text', class: 'lbl', value: p.label, placeholder: 'Tên chi tiết *', oninput: e => { p.label = e.target.value; const sp = stage.querySelectorAll('.pin')[i]?.querySelector('.pin-label'); if (sp) sp.textContent = p.label; } }),
+      el('input', { type: 'text', value: p.note || '', placeholder: 'Ghi chú (không bắt buộc)', oninput: e => (p.note = e.target.value) }),
+      el('button', { type: 'button', class: 'btn ghost small', onclick: () => { pins.splice(i, 1); draw(); } }, '✕'))));
+  };
+  f.file.onchange = () => { imgFile = f.file.files[0]; if (imgFile) { imgUrl = URL.createObjectURL(imgFile); if (!f.title.value) f.title.value = imgFile.name.replace(/\.[^.]+$/, ''); draw(); } };
+  const msg = el('div', { class: 'msg' });
+  const submit = el('button', { class: 'btn primary', type: 'submit' }, id ? 'Lưu thay đổi' : 'Đăng ảnh');
+  const form = el('form', { class: 'form', style: 'max-width:900px' },
+    el('label', {}, 'Tên ảnh *'), f.title,
+    el('div', { class: 'row', style: 'gap:12px;align-items:flex-end' },
+      el('div', { style: 'flex:1' }, el('label', {}, 'Môn học'), f.subject), el('div', { style: 'flex:1' }, el('label', {}, 'Loại ảnh'), f.category)),
+    el('label', {}, a ? 'Thay ảnh (không bắt buộc)' : 'Ảnh *'), f.file,
+    el('div', { class: 'hint' }, `Tối đa ${CFG.MAX_FILE_MB} MB. Chỉ dùng ảnh bạn có quyền chia sẻ.`),
+    el('label', {}, 'Chú thích trên ảnh'), stage, rows,
+    el('label', {}, 'Mô tả'), f.desc, msg, el('p', {}, submit));
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const setMsg = (t, c = '') => { msg.className = 'msg ' + c; msg.textContent = t; };
+    if (!f.title.value.trim()) return setMsg('Vui lòng nhập tên ảnh.', 'err');
+    if (!imgUrl) return setMsg('Vui lòng chọn ảnh.', 'err');
+    if (imgFile && imgFile.size > CFG.MAX_FILE_MB * 1024 * 1024) return setMsg(`Ảnh lớn hơn ${CFG.MAX_FILE_MB} MB.`, 'err');
+    const clean = pins.filter(p => p.label.trim()).map(p => ({ x: p.x, y: p.y, label: p.label.trim(), note: (p.note || '').trim() }));
+    submit.disabled = true; setMsg('Đang lưu...');
+    try {
+      let image_path = a?.image_path;
+      if (imgFile) { image_path = newPath(imgFile); check(await sb.storage.from(BUCKET).upload(image_path, imgFile, { contentType: imgFile.type })); }
+      const row = { title: f.title.value.trim(), subject: f.subject.value.trim() || 'Khác', category: f.category.value, description: f.desc.value, image_path, annotations: clean };
+      let newId = id;
+      if (id) check(await sb.from('atlas_images').update(row).eq('id', id));
+      else newId = check(await sb.from('atlas_images').insert({ ...row, teacher_id: me.id }).select('id').single()).id;
+      if (a && imgFile) await sb.storage.from(BUCKET).remove([a.image_path]);
+      toast('Đã lưu ảnh'); location.hash = '#/atlas/' + newId;
+    } catch (err) { setMsg(err.message || String(err), 'err'); submit.disabled = false; }
+  };
+  app.replaceChildren(el('h1', {}, id ? 'Sửa ảnh atlas' : 'Thêm ảnh atlas'), form);
+  draw();
+}
+
+// ---------------- CA LÂM SÀNG ----------------
+async function renderCases() {
+  document.title = 'Ca lâm sàng · ' + CFG.SITE_NAME;
+  const [cases, attempts, ppl] = await Promise.all([
+    sb.from('clinical_cases').select('id,title,subject,presentation,steps,teacher_id,created_at').order('created_at', { ascending: false }).then(check),
+    sb.from('case_attempts').select('case_id,score,max_score').eq('user_id', me.id).then(check),
+    people(),
+  ]);
+  const best = {};
+  attempts.forEach(t => { if (!best[t.case_id] || t.score > best[t.case_id].score) best[t.case_id] = t; });
+  app.replaceChildren(
+    pageHead('🩺 Ca lâm sàng', 'Đọc bệnh cảnh, chọn từng bước chẩn đoán và điều trị. Mỗi lựa chọn được chấm điểm và giải thích.',
+      isTeacher() && el('a', { class: 'btn primary', href: '#/case-edit' }, '＋ Soạn ca mới')),
+    cases.length ? el('div', { class: 'grid', style: 'margin-top:16px' }, cases.map(c => el('a', { class: 'card case-card', href: '#/case/' + c.id },
+      el('div', { class: 'card-body' },
+        el('div', { class: 'row' }, el('span', { class: 'tag' }, c.subject), best[c.id] ? el('span', { class: 'rating-mini' }, `Cao nhất ${best[c.id].score}/${best[c.id].max_score}`) : el('small', { class: 'muted' }, 'Chưa làm')),
+        el('h3', {}, c.title),
+        el('p', { class: 'case-intro' }, c.presentation),
+        el('p', { class: 'meta' }, [`${c.steps.length} bước`, ppl[c.teacher_id]?.full_name, fmtDate(c.created_at)].filter(Boolean).join(' · '))))))
+      : el('div', { class: 'empty', style: 'margin-top:16px' }, 'Chưa có ca lâm sàng nào.'));
+}
+
+async function renderCase(id) {
+  const c = (await sb.from('clinical_cases').select('*').eq('id', id).maybeSingle()).data;
+  if (!c) return app.replaceChildren(el('div', { class: 'empty' }, 'Không tìm thấy ca lâm sàng.'));
+  document.title = c.title + ' · Ca lâm sàng';
+  const ppl = await people();
+  const max = c.steps.reduce((s, st) => s + Math.max(0, ...st.options.map(o => Number(o.points) || 0)), 0);
+  let total = 0;
+  const flow = el('div');
+  const scoreEl = el('b', {}, `0/${max}`);
+
+  const showStep = i => {
+    if (i >= c.steps.length) {
+      sb.from('case_attempts').insert({ case_id: id, user_id: me.id, score: total, max_score: max }).then(({ error }) => error && toast(error.message, true));
+      const pct = max ? Math.round(total / max * 100) : 100;
+      flow.append(el('div', { class: 'panel case-end' },
+        el('h2', { style: 'margin-top:0' }, '🏁 Kết thúc ca'),
+        el('p', {}, el('b', { class: 'big-num' }, `${total}/${max}`), ` điểm · ${pct}% ${pct >= 80 ? '🎉' : ''}`),
+        c.conclusion && el('div', { class: 'desc' }, c.conclusion),
+        el('p', {}, el('button', { class: 'btn primary', onclick: () => renderCase(id) }, '↻ Làm lại'), ' ', el('a', { class: 'btn', href: '#/cases' }, 'Ca khác'))));
+      flow.lastChild.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+    const st = c.steps[i];
+    const top = Math.max(0, ...st.options.map(o => Number(o.points) || 0));
+    const opts = st.options.map((o, j) => el('button', { class: 'case-opt', onclick: () => pick(j) }, el('span', {}, o.text)));
+    const result = el('div');
+    const pick = j => {
+      opts.forEach(b => (b.disabled = true));
+      const got = Number(st.options[j].points) || 0;
+      total += got; scoreEl.textContent = `${total}/${max}`;
+      st.options.forEach((o, k) => {
+        const p = Number(o.points) || 0;
+        opts[k].classList.add(p === top ? 'best' : p > 0 ? 'ok' : 'bad');
+        if (k === j) opts[k].classList.add('picked');
+        opts[k].append(el('small', { class: 'pts' }, `${p} điểm`), o.feedback && el('div', { class: 'fb' }, o.feedback));
+      });
+      result.replaceChildren(el('p', { class: 'msg ' + (got === top ? 'ok' : 'err') }, got === top ? `✓ Chính xác, +${got} điểm` : `Bạn được ${got}/${top} điểm. Xem giải thích từng lựa chọn ở trên.`),
+        el('button', { class: 'btn primary', onclick: e => { e.target.remove(); showStep(i + 1); } }, i + 1 < c.steps.length ? 'Bước tiếp theo →' : 'Xem kết quả'));
+    };
+    flow.append(el('div', { class: 'panel case-step' },
+      el('div', { class: 'ol-head' }, `BƯỚC ${i + 1}/${c.steps.length}`),
+      st.info && el('div', { class: 'case-info' }, st.info),
+      el('h3', {}, st.prompt),
+      el('div', { class: 'case-opts' }, opts), result));
+    if (i > 0) flow.lastChild.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  app.replaceChildren(
+    el('p', {}, el('a', { href: '#/cases', class: 'muted' }, '← Ca lâm sàng')),
+    el('div', { class: 'row' }, el('h1', { style: 'margin:0' }, c.title),
+      el('div', { class: 'actions' }, el('span', { class: 'score-pill' }, 'Điểm: ', scoreEl),
+        canEditRow(c) && el('a', { class: 'btn', href: '#/case-edit/' + id }, '✎ Sửa'),
+        canEditRow(c) && el('button', { class: 'btn danger', onclick: async () => {
+          if (!confirm('Xoá ca lâm sàng này?')) return;
+          const { error } = await sb.from('clinical_cases').delete().eq('id', id);
+          if (error) return toast(error.message, true);
+          toast('Đã xoá'); location.hash = '#/cases';
+        } }, 'Xoá'))),
+    el('p', { class: 'meta' }, el('span', { class: 'tag' }, c.subject), ' ', [ppl[c.teacher_id]?.full_name, `${c.steps.length} bước`].filter(Boolean).join(' · ')),
+    el('div', { class: 'panel case-present' }, el('div', { class: 'ol-head' }, 'BỆNH CẢNH'), el('div', { class: 'desc' }, c.presentation)),
+    flow);
+  if (c.steps.length) showStep(0); else flow.append(el('div', { class: 'empty' }, 'Ca này chưa có bước nào.'));
+}
+
+async function renderCaseEdit(id) {
+  if (!isTeacher()) { location.hash = '#/cases'; return; }
+  let c = null;
+  if (id) {
+    c = (await sb.from('clinical_cases').select('*').eq('id', id).maybeSingle()).data;
+    if (!c || !canEditRow(c)) return app.replaceChildren(el('div', { class: 'empty' }, 'Bạn không có quyền sửa ca này.'));
+  }
+  const f = {
+    title: el('input', { type: 'text', value: c?.title || '', placeholder: 'VD: Nam 58 tuổi đau ngực cấp' }),
+    subject: el('input', { type: 'text', value: c?.subject || '', placeholder: 'VD: Tim mạch' }),
+    present: el('textarea', { placeholder: 'Lý do vào viện, bệnh sử, tiền sử, khám lâm sàng...', style: 'min-height:140px' }),
+    concl: el('textarea', { placeholder: 'Chẩn đoán cuối cùng, bài học rút ra...' }),
+  };
+  f.present.value = c?.presentation || ''; f.concl.value = c?.conclusion || '';
+  const stepsBox = el('div');
+  const addStep = (st = { prompt: '', info: '', options: [{ text: '', points: 10, feedback: '' }, { text: '', points: 0, feedback: '' }] }) => {
+    const opts = el('div');
+    const addOpt = (o = { text: '', points: 0, feedback: '' }) => opts.append(el('div', { class: 'case-optedit' },
+      el('input', { type: 'text', class: 'o-text', value: o.text, placeholder: 'Lựa chọn' }),
+      el('input', { type: 'number', class: 'o-pts', value: o.points, min: 0, max: 10, title: 'Điểm (0 đến 10)' }),
+      el('input', { type: 'text', class: 'o-fb', value: o.feedback || '', placeholder: 'Giải thích khi chọn phương án này' }),
+      el('button', { type: 'button', class: 'btn ghost small', onclick: e => e.target.closest('.case-optedit').remove() }, '✕')));
+    st.options.forEach(addOpt);
+    stepsBox.append(el('div', { class: 'qedit step-edit' },
+      el('div', { class: 'row' }, el('b', { class: 'step-no' }, 'Bước'), el('button', { type: 'button', class: 'btn danger small', onclick: e => { e.target.closest('.step-edit').remove(); renum(); } }, 'Xoá bước')),
+      el('textarea', { class: 'input s-info', placeholder: 'Thông tin mới ở bước này (kết quả xét nghiệm, diễn tiến...). Không bắt buộc.', rows: 2, style: 'margin-top:6px' }, st.info || ''),
+      el('input', { type: 'text', class: 'input s-prompt', value: st.prompt, placeholder: 'Câu hỏi của bước, VD: Xét nghiệm nào cần làm ngay?', style: 'margin-top:6px' }),
+      el('div', { class: 'hint' }, 'Lựa chọn · Điểm (0 đến 10, cao nhất là đáp án tốt nhất) · Giải thích'),
+      opts, el('button', { type: 'button', class: 'btn ghost small', onclick: () => addOpt() }, '+ Thêm lựa chọn')));
+    stepsBox.lastChild.querySelector('.s-info').value = st.info || '';
+    renum();
+  };
+  const renum = () => stepsBox.querySelectorAll('.step-no').forEach((b, i) => (b.textContent = `Bước ${i + 1}`));
+  (c?.steps?.length ? c.steps : [undefined]).forEach(s => addStep(s));
+  const msg = el('div', { class: 'msg' });
+  const submit = el('button', { class: 'btn primary', type: 'submit' }, id ? 'Lưu thay đổi' : 'Đăng ca lâm sàng');
+  const form = el('form', { class: 'form', style: 'max-width:900px' },
+    el('label', {}, 'Tên ca *'), f.title, el('label', {}, 'Chuyên khoa / môn'), f.subject,
+    el('label', {}, 'Bệnh cảnh ban đầu *'), f.present,
+    el('label', {}, 'Các bước xử trí'), stepsBox,
+    el('button', { type: 'button', class: 'btn', onclick: () => addStep() }, '+ Thêm bước'),
+    el('label', {}, 'Kết luận (hiện khi học viên làm xong)'), f.concl, msg, el('p', {}, submit));
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const setMsg = (t, cl = '') => { msg.className = 'msg ' + cl; msg.textContent = t; };
+    const steps = [...stepsBox.querySelectorAll('.step-edit')].map(d => ({
+      prompt: d.querySelector('.s-prompt').value.trim(), info: d.querySelector('.s-info').value.trim(),
+      options: [...d.querySelectorAll('.case-optedit')].map(o => ({ text: o.querySelector('.o-text').value.trim(),
+        points: Math.max(0, Math.min(10, Number(o.querySelector('.o-pts').value) || 0)), feedback: o.querySelector('.o-fb').value.trim() })).filter(o => o.text),
+    })).filter(s => s.prompt);
+    if (!f.title.value.trim() || !f.present.value.trim()) return setMsg('Cần có tên ca và bệnh cảnh.', 'err');
+    if (!steps.length) return setMsg('Cần ít nhất 1 bước có câu hỏi.', 'err');
+    const bad = steps.findIndex(s => s.options.length < 2);
+    if (bad >= 0) return setMsg(`Bước ${bad + 1} cần ít nhất 2 lựa chọn.`, 'err');
+    submit.disabled = true;
+    const row = { title: f.title.value.trim(), subject: f.subject.value.trim() || 'Khác', presentation: f.present.value, steps, conclusion: f.concl.value };
+    try {
+      let newId = id;
+      if (id) check(await sb.from('clinical_cases').update(row).eq('id', id));
+      else newId = check(await sb.from('clinical_cases').insert({ ...row, teacher_id: me.id }).select('id').single()).id;
+      toast('Đã lưu ca lâm sàng'); location.hash = '#/case/' + newId;
+    } catch (err) { setMsg(err.message || String(err), 'err'); submit.disabled = false; }
+  };
+  app.replaceChildren(el('h1', {}, id ? 'Sửa ca lâm sàng' : 'Soạn ca lâm sàng'), form);
+}
+
 // ---------------- Định tuyến ----------------
 async function route() {
   if (!me || !['student', 'teacher', 'admin'].includes(me.role)) return;
@@ -728,6 +1152,12 @@ async function route() {
     else if (page === 'edit' && arg) await renderEditor(arg, location.hash.split('/')[3]);
     else if (page === 'admin') await renderAdmin(arg || 'pending');
     else if (page === 'me') await renderMe();
+    else if (page === 'exam') await renderExam();
+    else if (page === 'atlas') await (arg ? renderAtlasView(arg) : renderAtlas());
+    else if (page === 'atlas-edit') await renderAtlasEdit(arg);
+    else if (page === 'cases') await renderCases();
+    else if (page === 'case' && arg) await renderCase(arg);
+    else if (page === 'case-edit') await renderCaseEdit(arg);
     else await renderHome(page === 'search' ? decodeURIComponent(arg || '') : '');
   } catch (e) {
     console.error(e);
