@@ -72,16 +72,20 @@ function renderNav() {
   nav.replaceChildren(
     el('div', { class: 'pillnav' },
       link('#/', 'Bài giảng', ['', 'watch', 'search', 'upload', 'edit']),
+      link('#/courses', 'Khoá học', ['courses', 'course']),
       link('#/exam', 'Thi thử', ['exam']),
       link('#/atlas', 'Atlas', ['atlas', 'atlas-edit']),
       link('#/cases', 'Ca lâm sàng', ['cases', 'case', 'case-edit']),
+      link('#/rank', 'Xếp hạng', ['rank']),
       isAdmin() && el('a', { href: '#/admin', class: 'navlink' + (page === 'admin' ? ' active' : ''), id: 'adminBtn' }, 'Quản trị')),
     el('div', { class: 'nav-right' },
+      me && el('div', { class: 'bell', id: 'bell' }),
       isTeacher() && el('a', { href: '#/upload', class: 'btn primary' }, '＋ Đăng bài'),
       me && el('a', { href: '#/me', title: me.full_name || me.email }, avatar(me))),
   );
   if (isAdmin()) sb.from('profiles').select('id', { count: 'exact', head: true }).eq('role', 'pending')
     .then(({ count }) => { if (count) $('#adminBtn')?.append(el('span', { class: 'pill pending' }, count)); });
+  if (me) renderBell();
 }
 
 function renderLogin() {
@@ -119,7 +123,7 @@ async function signOut() { await sb.auth.signOut(); location.hash = '#/'; locati
 
 // ---------------- Trang chủ ----------------
 let currentSubject = '';
-const LIST_COLS = 'id,title,subject,teacher_id,thumbnail_path,views,created_at,status,outline,live_url';
+const LIST_COLS = '*';
 const timeAgo = iso => {
   const m = Math.round((Date.now() - new Date(iso)) / 60000);
   return m < 60 ? `${Math.max(m, 1)} phút trước` : m < 1440 ? `${Math.round(m / 60)} giờ trước` : m < 43200 ? `${Math.round(m / 1440)} ngày trước` : fmtDate(iso);
@@ -261,6 +265,7 @@ async function renderHome(q = '') {
         el('div', {}, el('b', {}, pct + '%'), el('small', {}, `bạn đã học (${done}/${published.length})`))),
       (currentSubject || extraSubj.length > 0) && el('div', { class: 'chips', style: 'margin:18px 0 0' },
         currentSubject && el('button', { class: 'chip active', onclick: () => pickSubject(currentSubject) }, `Đang lọc: ${currentSubject} ✕`),
+        currentSubject && el('a', { class: 'chip course-chip', href: '#/course/' + encodeURIComponent(currentSubject) }, `📚 Học theo khoá ${currentSubject} ›`),
         extraSubj.map(s => el('button', { class: 'chip' + (s === currentSubject ? ' active' : ''), onclick: () => pickSubject(s) }, `${s} (${count[s]})`)))),
     subjects.length ? map : el('div', { class: 'bodymap empty-map' }, el('p', {}, 'Khi có bài giảng, các môn học sẽ sáng lên trên cơ thể.')));
 
@@ -324,7 +329,7 @@ function youtubeEmbed(url) {
   } catch { return null; }
 }
 
-async function renderWatch(id) {
+async function renderWatch(id, startT = null) {
   const { data: l } = await sb.from('lectures').select('*').eq('id', id).maybeSingle();
   if (!l) { app.replaceChildren(el('div', { class: 'empty' }, 'Không tìm thấy bài giảng.')); return; }
   document.title = l.title + ' · ' + CFG.SITE_NAME;
@@ -337,15 +342,17 @@ async function renderWatch(id) {
     loadRatings(),
   ]);
   const canEdit = isAdmin() || (isTeacher() && l.teacher_id === me.id);
-  let media, doneBtn = null, saveProgress = async () => {};
+  let media, doneBtn = null, saveProgress = async () => {}, video = null, playerTools = null;
 
   if (status === 'published') {
     // --- Video + tiến độ ---
-    const video = el('video', { class: 'player', controls: true, preload: 'metadata', playsinline: true, src: videoUrl, poster: posterUrl });
+    video = el('video', { class: 'player', controls: true, preload: 'metadata', playsinline: true, src: videoUrl, poster: posterUrl });
     let completed = !!prog?.completed, lastSave = 0, counted = false;
     video.addEventListener('loadedmetadata', () => {
-      if (prog?.last_position > 5 && prog.last_position < video.duration - 5) video.currentTime = prog.last_position;
+      if (startT != null && startT < video.duration) { video.currentTime = startT; video.play().catch(() => {}); }
+      else if (prog?.last_position > 5 && prog.last_position < video.duration - 5) video.currentTime = prog.last_position;
     }, { once: true });
+    playerTools = playerBar(video, l);
     video.addEventListener('play', () => { if (!counted) { counted = true; sb.rpc('add_view', { p_lecture: id }); } });
     saveProgress = async (force = false) => {
       if (!force && Date.now() - lastSave < 10000) return;
@@ -398,6 +405,8 @@ async function renderWatch(id) {
   const statusTag = status === 'live' ? el('span', { class: 'tag live' }, '● Đang live') : status === 'outline' ? el('span', { class: 'tag warn' }, 'Chưa quay') : null;
   const main = el('div', {},
     media,
+    playerTools,
+    el('div', { id: 'courseNav' }),
     el('h1', {}, l.title),
     el('div', { class: 'row' },
       el('p', { class: 'meta' }, el('span', { class: 'tag' }, l.subject), ' ', statusTag, '  ',
@@ -417,14 +426,16 @@ async function renderWatch(id) {
         const { data } = await sb.storage.from(BUCKET).createSignedUrl(f.path, 600, { download: f.name });
         if (data?.signedUrl) location.href = data.signedUrl; else toast('Không tải được tệp', true);
       } }, '📄', el('span', {}, f.name), el('small', { class: 'muted' }, fmtSize(f.size)))))),
+    status === 'published' && el('div', { id: 'notes' }),
     el('div', { id: 'quiz' }),
     el('div', { id: 'comments' }),
   );
-  const side = el('aside', { class: 'side' }, el('h2', {}, 'Bài giảng khác'));
+  const side = el('aside', { class: 'side' }, el('div', { id: 'courseSide' }), el('h2', {}, 'Bài giảng khác'));
   app.replaceChildren(el('div', { class: 'watch' }, main, side));
   window.addEventListener('hashchange', () => saveProgress(true), { once: true });
 
-  if (status === 'published') renderQuiz(id, $('#quiz'), canEdit);
+  if (status === 'published') { renderQuiz(id, $('#quiz'), canEdit); renderNotes(id, $('#notes'), video); }
+  renderCourseNav(l, $('#courseNav'), $('#courseSide'));
   renderComments(id, $('#comments'), ppl, status === 'outline' ? '💡 Góp ý cho đề cương' : '💬 Hỏi đáp',
     status === 'outline' ? 'Bạn muốn người giảng thêm, bớt hay sửa ý nào?' : 'Đặt câu hỏi hoặc bình luận...');
 
@@ -442,7 +453,7 @@ async function renderWatch(id) {
 async function deleteLecture(l, files) {
   if (!confirm(`Xoá bài giảng "${l.title}"? Video và tài liệu sẽ bị xoá vĩnh viễn.`)) return;
   try {
-    const paths = [l.video_path, l.thumbnail_path, ...files.map(f => f.path)].filter(Boolean);
+    const paths = [l.video_path, l.thumbnail_path, l.subtitle_path, ...files.map(f => f.path)].filter(Boolean);
     check(await sb.from('lectures').delete().eq('id', l.id));
     await sb.storage.from(BUCKET).remove(paths);
     toast('Đã xoá bài giảng');
@@ -557,7 +568,7 @@ async function renderEditor(id, forceType) {
     quiz = (await sb.rpc('get_quiz_for_edit', { p_lecture: id })).data || [];
   }
   document.title = (id ? 'Sửa bài giảng' : 'Đăng bài giảng') + ' · ' + CFG.SITE_NAME;
-  const { data: subjRows } = await sb.from('lectures').select('subject');
+  const { data: subjRows } = await sb.from('lectures').select('subject,chapter,lesson_no');
   const subjects = [...new Set((subjRows || []).map(r => r.subject))];
 
   const f = {
@@ -567,7 +578,23 @@ async function renderEditor(id, forceType) {
     video: el('input', { type: 'file', accept: 'video/mp4,video/webm,video/ogg,video/quicktime', hidden: true }),
     thumb: el('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp' }),
     files: el('input', { type: 'file', multiple: true }),
+    chapter: el('input', { type: 'text', list: 'chapList', maxlength: 120, value: l?.chapter || '', placeholder: 'VD: Chương 1: Tim' }),
+    lesson: el('input', { type: 'number', min: 0, max: 999, value: l?.lesson_no || '', placeholder: 'VD: 1' }),
+    sub: el('input', { type: 'file', accept: '.vtt,.srt,text/vtt' }),
+    subDel: el('input', { type: 'checkbox' }),
   };
+  const chapList = el('datalist', { id: 'chapList' });
+  const fillChapters = () => {
+    const rows = (subjRows || []).filter(r => r.subject === (f.subject.value.trim() || 'Khác') && r.chapter);
+    chapList.replaceChildren(...[...new Set(rows.map(r => r.chapter))].sort(natCmp).map(c => el('option', { value: c })));
+    if (!id && !f.lesson.value && f.chapter.value.trim()) {
+      const nums = rows.filter(r => r.chapter === f.chapter.value.trim()).map(r => r.lesson_no || 0);
+      f.lesson.placeholder = 'Gợi ý: ' + (nums.length ? Math.max(...nums) + 1 : 1);
+    }
+  };
+  f.subject.addEventListener('change', fillChapters);
+  f.chapter.addEventListener('change', fillChapters);
+  fillChapters();
   f.desc.value = l?.description || '';
   let type = forceType || l?.status || 'published';
   f.type = el('div', { class: 'type-pick' }, [['published', '🎬 Bài giảng có video'], ['outline', '☆ Đề cương chờ góp ý'], ['live', '● Phát trực tiếp']]
@@ -636,13 +663,20 @@ async function renderEditor(id, forceType) {
   const form = el('form', { class: 'form' },
     el('label', {}, 'Loại bài'), f.type,
     el('label', {}, 'Tiêu đề *'), f.title,
-    el('label', {}, 'Môn học'), f.subject, el('datalist', { id: 'subjList' }, subjects.map(s => el('option', { value: s }))),
+    el('label', {}, 'Môn học (khoá học)'), f.subject, el('datalist', { id: 'subjList' }, subjects.map(s => el('option', { value: s }))),
+    el('div', { class: 'grid2' },
+      el('div', {}, el('label', {}, 'Chương'), f.chapter, chapList),
+      el('div', {}, el('label', {}, 'Bài số'), f.lesson)),
+    el('div', { class: 'hint' }, 'Bài được xếp theo Môn, rồi Chương, rồi Bài số. Có thể để trống và sắp xếp sau ở trang Khoá học.'),
     el('label', {}, 'Mô tả'), f.desc,
     sec('outline live', el('label', {}, 'Đề cương (mỗi dòng một ý)'), f.outline,
       el('div', { class: 'hint' }, 'Học viên sẽ đọc và góp ý trước khi bạn quay.')),
     sec('live', el('label', {}, 'Link phát trực tiếp *'), f.live,
       el('div', { class: 'hint' }, 'Live trên YouTube (chọn chế độ "Không công khai") rồi dán link vào đây, video sẽ hiện ngay trên trang. Link Google Meet hoặc Zoom thì học viên bấm nút để vào.')),
     sec('published', el('label', {}, l?.video_path ? 'Video' : 'Video *'), drop, f.video),
+    sec('published', el('label', {}, 'Phụ đề (không bắt buộc, tệp .vtt hoặc .srt)'), f.sub,
+      l?.subtitle_path && el('label', { class: 'check' }, f.subDel, 'Xoá phụ đề hiện có'),
+      el('div', { class: 'hint' }, 'Phụ đề tiếng Việt sẽ hiện trên video, người xem bật tắt bằng nút CC.')),
     el('label', {}, 'Ảnh bìa (không bắt buộc)'), f.thumb,
     el('label', {}, 'Tài liệu đính kèm (PDF, slide, Word...)'), oldList, f.files,
     el('div', { class: 'hint' }, `Mỗi tệp tối đa ${CFG.MAX_FILE_MB} MB.`),
@@ -684,8 +718,17 @@ async function renderEditor(id, forceType) {
         check(await sb.storage.from(BUCKET).upload(p, f.thumb.files[0], { contentType: f.thumb.files[0].type }));
         uploaded.push(p); thumbnail_path = p;
       }
+      let subtitle_path = f.subDel.checked ? null : (l?.subtitle_path || null);
+      if (f.sub.files[0] && type === 'published') {
+        setMsg('Đang tải phụ đề...');
+        const vtt = toVtt(await f.sub.files[0].text());
+        const p = newPath({ name: 'phude.vtt' });
+        check(await sb.storage.from(BUCKET).upload(p, new Blob([vtt], { type: 'text/vtt' }), { contentType: 'text/vtt' }));
+        uploaded.push(p); subtitle_path = p;
+      }
       const row = { title: f.title.value.trim(), subject: f.subject.value.trim() || 'Khác', description: f.desc.value, video_path, thumbnail_path,
-        status: type, outline: f.outline.value, live_url: type === 'live' ? f.live.value.trim() : null };
+        status: type, outline: f.outline.value, live_url: type === 'live' ? f.live.value.trim() : null,
+        chapter: f.chapter.value.trim(), lesson_no: Math.max(0, parseInt(f.lesson.value, 10) || 0), subtitle_path };
       let lectureId = id;
       if (id) check(await sb.from('lectures').update(row).eq('id', id));
       else lectureId = check(await sb.from('lectures').insert({ ...row, teacher_id: me.id }).select('id').single()).id;
@@ -706,6 +749,7 @@ async function renderEditor(id, forceType) {
       const stale = [];
       if (l && videoFile && type === 'published' && l.video_path) stale.push(l.video_path);
       if (l && f.thumb.files[0] && l.thumbnail_path) stale.push(l.thumbnail_path);
+      if (l?.subtitle_path && subtitle_path !== l.subtitle_path) stale.push(l.subtitle_path);
       if (stale.length) await sb.storage.from(BUCKET).remove(stale);
 
       setMsg('Đã lưu!', 'ok');
@@ -725,6 +769,7 @@ async function renderEditor(id, forceType) {
 async function renderAdmin(tab = 'pending') {
   if (!isAdmin()) { location.hash = '#/'; return; }
   document.title = 'Quản trị · ' + CFG.SITE_NAME;
+  if (tab === 'stats') return renderAdminStats();
   const users = check(await sb.from('profiles').select('*').order('created_at', { ascending: false }));
   const [{ data: prog }, { count: lectureCount }] = await Promise.all([
     sb.from('progress').select('user_id').eq('completed', true),
@@ -759,7 +804,8 @@ async function renderAdmin(tab = 'pending') {
     el('h1', {}, '⚙ Quản trị'),
     el('div', { class: 'tabs' },
       el('a', { href: '#/admin/pending', class: 'btn' + (tab === 'pending' ? ' primary' : '') }, `Chờ duyệt (${groups.pending.length})`),
-      el('a', { href: '#/admin/all', class: 'btn' + (tab === 'all' ? ' primary' : '') }, `Thành viên (${groups.all.length})`)),
+      el('a', { href: '#/admin/all', class: 'btn' + (tab === 'all' ? ' primary' : '') }, `Thành viên (${groups.all.length})`),
+      el('a', { href: '#/admin/stats', class: 'btn' }, '📊 Thống kê')),
     rows.length
       ? el('div', { class: 'table-wrap' }, el('table', {},
           el('tr', {}, el('th', {}, 'Người dùng'), el('th', {}, 'Ngày đăng ký'), tab === 'all' && el('th', {}, 'Bài đã học'), el('th', {}, tab === 'pending' ? 'Duyệt' : 'Quyền')),
@@ -785,6 +831,7 @@ async function renderMe() {
       el('div', { class: 'user-cell' }, avatar(me), el('div', {}, el('h1', { style: 'margin:0' }, me.full_name || me.email),
         el('span', { class: 'muted' }, `${me.email} · ${ROLE_NAMES[me.role]}`))),
       el('button', { class: 'btn', onclick: signOut }, 'Đăng xuất')),
+    el('div', { id: 'myBadges' }),
     el('h2', {}, `📈 Tiến độ học: ${done}/${lectures.length} bài`),
     el('div', { class: 'bar', style: 'height:10px' }, el('div', { style: `width:${lectures.length ? done / lectures.length * 100 : 0}%` })),
     el('div', { class: 'table-wrap', style: 'margin-top:16px' }, el('table', {},
@@ -793,7 +840,10 @@ async function renderMe() {
         el('td', {}, el('a', { href: '#/watch/' + l.id }, l.title)),
         el('td', {}, l.subject),
         el('td', {}, pmap[l.id]?.completed ? '✅ Đã học' : pmap[l.id] ? '▶ Đang học' : '—'),
-        el('td', {}, best[l.id] ? `${best[l.id].score}/${best[l.id].total}` : '—'))))));
+        el('td', {}, best[l.id] ? `${best[l.id].score}/${best[l.id].total}` : '—'))))),
+    el('div', { id: 'myNotes' }));
+  renderMyBadges($('#myBadges'));
+  renderMyNotes($('#myNotes'));
 }
 
 // =============================================================
@@ -1214,13 +1264,425 @@ async function renderCaseEdit(id) {
   app.replaceChildren(el('h1', {}, id ? 'Sửa ca lâm sàng' : 'Soạn ca lâm sàng'), form);
 }
 
+// =============================================================
+// CẬP NHẬT 4: KHOÁ HỌC · GHI CHÚ THEO MỐC · XẾP HẠNG · THÔNG BÁO · THỐNG KÊ · PHỤ ĐỀ
+// =============================================================
+const natCmp = (a, b) => String(a).localeCompare(String(b), 'vi', { numeric: true });
+const hms = sec => { sec = Math.max(0, Math.floor(sec || 0)); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s2 = sec % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : String(m).padStart(2, '0')) + ':' + String(s2).padStart(2, '0'); };
+const enc = encodeURIComponent;
+function toVtt(txt) {
+  txt = String(txt).replace(/^\uFEFF/, '').replace(/\r/g, '');
+  if (/^WEBVTT/.test(txt)) return txt;
+  return 'WEBVTT\n\n' + txt.replace(/(\d{1,2}:\d\d:\d\d),(\d{3})/g, '$1.$2');
+}
+
+// ---------------- Thanh tốc độ phát + phụ đề ----------------
+function playerBar(video, l) {
+  const speeds = [0.75, 1, 1.25, 1.5, 1.75, 2];
+  let cur = Number(localStorage.getItem('vh_speed')) || 1;
+  const btns = speeds.map(v => el('button', { type: 'button', class: 'sp', onclick: () => setSpeed(v) }, String(v).replace('.', ',') + '×'));
+  const setSpeed = v => {
+    cur = v; video.defaultPlaybackRate = v; video.playbackRate = v;
+    try { localStorage.setItem('vh_speed', v); } catch {}
+    btns.forEach((b, i) => b.classList.toggle('on', speeds[i] === v));
+  };
+  setSpeed(cur);
+  video.addEventListener('loadedmetadata', () => setSpeed(cur));
+  const bar = el('div', { class: 'player-bar' }, el('span', { class: 'pb-l' }, 'Tốc độ'), el('div', { class: 'speeds' }, btns));
+  if (l.subtitle_path) {
+    const cc = el('button', { type: 'button', class: 'sp cc', disabled: true, title: 'Bật/tắt phụ đề' }, 'CC Phụ đề');
+    bar.append(cc);
+    (async () => {
+      const url = await signedUrl(l.subtitle_path, 3600);
+      const res = await fetch(url);
+      if (!res.ok) throw new Error();
+      const src = URL.createObjectURL(new Blob([toVtt(await res.text())], { type: 'text/vtt' }));
+      const tr = el('track', { kind: 'subtitles', srclang: 'vi', label: 'Tiếng Việt', src, default: true });
+      video.append(tr);
+      let on = localStorage.getItem('vh_cc') !== '0';
+      const apply = () => { for (const t of video.textTracks) t.mode = on ? 'showing' : 'hidden'; cc.classList.toggle('on', on); };
+      tr.addEventListener('load', apply); setTimeout(apply, 400);
+      cc.disabled = false;
+      cc.onclick = () => { on = !on; try { localStorage.setItem('vh_cc', on ? '1' : '0'); } catch {} apply(); };
+    })().catch(() => { cc.textContent = 'Không tải được phụ đề'; });
+  }
+  return bar;
+}
+
+// ---------------- Ghi chú theo mốc video ----------------
+async function renderNotes(lectureId, box, video) {
+  const { data, error } = await sb.from('video_notes').select('*').eq('lecture_id', lectureId).eq('user_id', me.id).order('t');
+  if (error || !box) return;
+  let notes = data || [], tAt = null;
+  const input = el('input', { type: 'text', class: 'input', maxlength: 1000, placeholder: 'Gõ ghi chú cho đoạn đang xem rồi bấm Enter…' });
+  const at = el('button', { type: 'submit', class: 'btn primary' }, '📌 Ghi tại 00:00');
+  const upd = () => (at.textContent = '📌 Ghi tại ' + hms(tAt ?? video.currentTime));
+  video.addEventListener('timeupdate', upd);
+  input.addEventListener('input', () => { if (tAt == null && input.value) { tAt = video.currentTime || 0; upd(); } if (!input.value) { tAt = null; upd(); } });
+  const list = el('div', { class: 'notes-list' });
+  const seek = t => { video.currentTime = t; video.play().catch(() => {}); video.scrollIntoView({ behavior: 'smooth', block: 'center' }); };
+  const draw = () => list.replaceChildren(...(notes.length ? notes.map(n => el('div', { class: 'note-row' },
+    el('button', { type: 'button', class: 'ts', title: 'Xem lại đoạn này', onclick: () => seek(n.t) }, '▶ ' + hms(n.t)),
+    el('span', { class: 'nb' }, n.body),
+    el('button', { type: 'button', class: 'btn ghost small', title: 'Xoá ghi chú', onclick: async () => {
+      const { error: e } = await sb.from('video_notes').delete().eq('id', n.id);
+      if (e) return toast(e.message, true);
+      notes = notes.filter(x => x !== n); draw();
+    } }, '✕')))
+    : [el('p', { class: 'muted' }, 'Chưa có ghi chú. Đang xem tới đoạn quan trọng thì gõ ghi chú và bấm Enter. Lần sau bấm vào mốc giờ để nhảy đúng đoạn đó.')]));
+  const form = el('form', { class: 'note-form', onsubmit: async e => {
+    e.preventDefault();
+    const body = input.value.trim();
+    if (!body) return input.focus();
+    const t = Math.floor(tAt ?? video.currentTime ?? 0);
+    const { data: row, error: e2 } = await sb.from('video_notes').insert({ lecture_id: lectureId, user_id: me.id, t, body }).select().single();
+    if (e2) return toast(e2.message, true);
+    notes = [...notes, row].sort((a, b) => a.t - b.t);
+    input.value = ''; tAt = null; upd(); draw();
+  } }, input, at);
+  box.replaceChildren(el('div', { class: 'panel notes-panel' },
+    el('h2', { style: 'margin-top:0' }, '📌 Ghi chú của tôi ', el('small', { class: 'muted' }, '· chỉ mình bạn thấy')), form, list));
+  draw();
+}
+
+async function renderMyNotes(box) {
+  const { data, error } = await sb.from('video_notes').select('id,t,body,lecture_id,created_at,lectures(title,subject)')
+    .eq('user_id', me.id).order('created_at', { ascending: false }).limit(300);
+  if (error || !data?.length || !box) return;
+  const by = new Map();
+  data.forEach(n => { if (!by.has(n.lecture_id)) by.set(n.lecture_id, []); by.get(n.lecture_id).push(n); });
+  box.replaceChildren(el('h2', {}, `📌 Ghi chú theo mốc video (${data.length})`),
+    el('div', { class: 'my-notes' }, [...by.entries()].map(([lid, ns]) => el('div', { class: 'panel' },
+      el('div', { class: 'row' }, el('a', { href: '#/watch/' + lid }, el('b', {}, ns[0].lectures?.title || 'Bài giảng')), el('span', { class: 'tag' }, ns[0].lectures?.subject || '')),
+      ns.sort((a, b) => a.t - b.t).map(n => el('div', { class: 'note-row' },
+        el('a', { class: 'ts', href: `#/watch/${lid}/${Math.floor(n.t)}` }, '▶ ' + hms(n.t)), el('span', { class: 'nb' }, n.body)))))));
+}
+
+// ---------------- Khoá học: Môn > Chương > Bài ----------------
+const NOCHAP = 'Chưa xếp chương';
+function courseTree(list) {
+  const map = new Map();
+  for (const l of list) { const c = (l.chapter || '').trim() || NOCHAP; if (!map.has(c)) map.set(c, []); map.get(c).push(l); }
+  const lessonCmp = (a, b) => ((a.lesson_no || 1e6) - (b.lesson_no || 1e6)) || (new Date(a.created_at) - new Date(b.created_at));
+  return [...map.entries()].sort(([a], [b]) => (a === NOCHAP) - (b === NOCHAP) || natCmp(a, b))
+    .map(([name, ls]) => ({ name, lessons: ls.sort(lessonCmp) }));
+}
+const flatCourse = tree => tree.flatMap(c => c.lessons);
+const statusNote = l => l.status === 'live' ? '● Đang live' : l.status === 'outline' ? 'Chưa quay' : '';
+
+async function renderCourses() {
+  document.title = 'Khoá học · ' + CFG.SITE_NAME;
+  const [lectures, prog, ppl] = await Promise.all([
+    sb.from('lectures').select(LIST_COLS).then(check),
+    sb.from('progress').select('lecture_id,completed').eq('user_id', me.id).then(check),
+    people(),
+  ]);
+  const done = new Set(prog.filter(p => p.completed).map(p => p.lecture_id));
+  const started = new Set(prog.map(p => p.lecture_id));
+  const bySubj = {};
+  lectures.forEach(l => (bySubj[l.subject] ||= []).push(l));
+  const subjects = Object.keys(bySubj).sort((a, b) => bySubj[b].length - bySubj[a].length || natCmp(a, b));
+  const cards = subjects.map(s => {
+    const tree = courseTree(bySubj[s]);
+    const pub = flatCourse(tree).filter(l => l.status === 'published');
+    const d = pub.filter(l => done.has(l.id)).length;
+    const pct = pub.length ? Math.round(d / pub.length * 100) : 0;
+    const next = pub.find(l => !done.has(l.id));
+    const teachers = [...new Set(bySubj[s].map(l => l.teacher_id))].slice(0, 4);
+    const [c1, c2] = subjColor(s).split(',');
+    return el('a', { class: 'course-card', href: '#/course/' + enc(s), style: `--c1:${c1};--c2:${c2}` },
+      el('div', { class: 'cc-top' }, el('small', {}, `${tree.filter(c => c.name !== NOCHAP).length} chương · ${bySubj[s].length} bài`), el('h3', {}, s)),
+      el('div', { class: 'cc-body' },
+        el('div', { class: 'cc-ppl' }, teachers.map(t => avatar(ppl[t])), el('span', { class: 'muted' }, teachers.map(t => ppl[t]?.full_name).filter(Boolean).slice(0, 2).join(', '))),
+        el('div', { class: 'bar' }, el('div', { style: `width:${pct}%` })),
+        el('div', { class: 'row' }, el('small', { class: 'muted' }, `${d}/${pub.length} bài · ${pct}%`),
+          el('b', { class: 'cc-go' }, pct === 100 ? '✓ Hoàn thành' : next && started.has(next.id) || d ? 'Học tiếp ›' : 'Bắt đầu ›'))));
+  });
+  app.replaceChildren(pageHead('📚 Khoá học', 'Mỗi môn là một khoá học. Bài giảng được xếp theo chương và thứ tự bài.',
+    isTeacher() && el('a', { class: 'btn primary', href: '#/upload' }, '＋ Đăng bài')),
+  cards.length ? el('div', { class: 'course-grid' }, cards) : el('div', { class: 'empty' }, 'Chưa có khoá học nào.'));
+}
+
+async function renderCourse(subject) {
+  document.title = subject + ' · ' + CFG.SITE_NAME;
+  const [lectures, prog, ppl] = await Promise.all([
+    sb.from('lectures').select(LIST_COLS).eq('subject', subject).then(check),
+    sb.from('progress').select('lecture_id,completed').eq('user_id', me.id).then(check),
+    people(),
+  ]);
+  if (!lectures.length) { app.replaceChildren(el('div', { class: 'empty' }, 'Khoá học này chưa có bài nào. ', el('a', { href: '#/courses' }, 'Xem các khoá khác'))); return; }
+  const done = new Set(prog.filter(p => p.completed).map(p => p.lecture_id));
+  const started = new Set(prog.map(p => p.lecture_id));
+  const tree = courseTree(lectures);
+  const flat = flatCourse(tree);
+  const pub = flat.filter(l => l.status === 'published');
+  const d = pub.filter(l => done.has(l.id)).length;
+  const pct = pub.length ? Math.round(d / pub.length * 100) : 0;
+  const next = pub.find(l => !done.has(l.id));
+  const [c1, c2] = subjColor(subject).split(',');
+  const canArrange = lectures.some(canEditRow);
+
+  const head = el('div', { class: 'course-head', style: `--c1:${c1};--c2:${c2}` },
+    el('a', { href: '#/courses', class: 'back' }, '← Tất cả khoá học'),
+    el('h1', {}, subject),
+    el('p', {}, `${tree.filter(c => c.name !== NOCHAP).length} chương · ${flat.length} bài · ${[...new Set(lectures.map(l => ppl[l.teacher_id]?.full_name).filter(Boolean))].join(', ')}`),
+    el('div', { class: 'ch-prog' }, el('div', { class: 'bar' }, el('div', { style: `width:${pct}%` })), el('b', {}, `${pct}%`), el('small', {}, `${d}/${pub.length} bài đã học`)),
+    el('div', { class: 'actions' },
+      next ? el('a', { class: 'btn primary', href: '#/watch/' + next.id }, (d || started.has(next.id) ? '▶ Học tiếp: ' : '▶ Bắt đầu: ') + next.title)
+        : pub.length ? el('span', { class: 'pill' }, '🎉 Bạn đã học xong khoá này') : null,
+      canArrange && el('button', { class: 'btn', onclick: () => arrange(true) }, '⇅ Sắp xếp chương và bài')));
+
+  const body = el('div', {});
+  const drawView = () => body.replaceChildren(...tree.map((c, ci) => {
+    const cp = c.lessons.filter(l => l.status === 'published');
+    const cd = cp.filter(l => done.has(l.id)).length;
+    let n = 0;
+    return el('section', { class: 'chap' },
+      el('div', { class: 'chap-h' }, el('span', { class: 'chap-i' }, c.name === NOCHAP ? '…' : ci + 1), el('h3', {}, c.name),
+        el('small', { class: 'muted' }, `${cd}/${cp.length} bài`), el('div', { class: 'bar mini' }, el('div', { style: `width:${cp.length ? cd / cp.length * 100 : 0}%` }))),
+      el('ol', { class: 'lessons' }, c.lessons.map(l => {
+        const isDone = done.has(l.id); n++;
+        return el('li', {}, el('a', { class: 'lesson' + (isDone ? ' done' : '') + (next && l.id === next.id ? ' next' : ''), href: '#/watch/' + l.id },
+          el('span', { class: 'ls-st' }, isDone ? '✓' : started.has(l.id) ? '▶' : n),
+          el('div', { class: 'ls-t' }, el('b', {}, l.title), el('small', {}, [ppl[l.teacher_id]?.full_name, `${l.views} lượt xem`].filter(Boolean).join(' · '))),
+          statusNote(l) && el('span', { class: 'tag ' + (l.status === 'live' ? 'live' : 'warn') }, statusNote(l)),
+          next && l.id === next.id && el('span', { class: 'ls-next' }, 'Bài tiếp theo')));
+      })));
+  }));
+
+  function arrange(on) {
+    if (!on) return drawView();
+    const chapters = [...new Set(lectures.map(l => l.chapter).filter(Boolean))].sort(natCmp);
+    const dl = el('datalist', { id: 'chapArr' }, chapters.map(c => el('option', { value: c })));
+    const rows = flat.map(l => {
+      const ok = canEditRow(l);
+      const ch = el('input', { type: 'text', class: 'input', list: 'chapArr', value: l.chapter || '', placeholder: 'Tên chương', disabled: !ok });
+      const no = el('input', { type: 'number', class: 'input', min: 0, max: 999, value: l.lesson_no || '', placeholder: 'Bài', disabled: !ok });
+      return { l, ch, no, tr: el('tr', {}, el('td', {}, l.title, !ok && el('small', { class: 'muted' }, ' (bài của người khác)')), el('td', {}, ch), el('td', { style: 'width:110px' }, no)) };
+    });
+    const save = el('button', { class: 'btn primary', onclick: async () => {
+      save.disabled = true;
+      const changed = rows.filter(r => !r.ch.disabled && (r.ch.value.trim() !== (r.l.chapter || '') || (parseInt(r.no.value, 10) || 0) !== (r.l.lesson_no || 0)));
+      try {
+        for (const r of changed) check(await sb.from('lectures').update({ chapter: r.ch.value.trim(), lesson_no: Math.max(0, parseInt(r.no.value, 10) || 0) }).eq('id', r.l.id));
+        toast(changed.length ? `Đã lưu thứ tự ${changed.length} bài` : 'Không có thay đổi');
+        renderCourse(subject);
+      } catch (e) { toast(e.message, true); save.disabled = false; }
+    } }, 'Lưu thứ tự');
+    body.replaceChildren(el('div', { class: 'panel' },
+      el('p', { class: 'hint', style: 'margin-top:0' }, 'Gõ tên chương (bài cùng tên chương sẽ vào một nhóm) và số thứ tự bài trong chương. Chương được xếp theo số trong tên, ví dụ "Chương 1", "Chương 2".'),
+      dl, el('div', { class: 'table-wrap' }, el('table', {}, el('tr', {}, el('th', {}, 'Bài giảng'), el('th', {}, 'Chương'), el('th', {}, 'Bài số')), rows.map(r => r.tr))),
+      el('div', { class: 'actions', style: 'margin-top:12px' }, save, el('button', { class: 'btn ghost', onclick: () => arrange(false) }, 'Huỷ'))));
+  }
+  drawView();
+  app.replaceChildren(head, body);
+}
+
+async function renderCourseNav(l, navBox, sideBox) {
+  const [{ data }, { data: prog }] = await Promise.all([
+    sb.from('lectures').select('id,title,chapter,lesson_no,status,created_at').eq('subject', l.subject),
+    sb.from('progress').select('lecture_id,completed').eq('user_id', me.id),
+  ]);
+  if (!data || data.length < 2 || !navBox?.isConnected) return;
+  const done = new Set((prog || []).filter(p => p.completed).map(p => p.lecture_id));
+  const tree = courseTree(data), flat = flatCourse(tree);
+  const i = flat.findIndex(x => x.id === l.id);
+  const prev = flat[i - 1], next = flat[i + 1];
+  const chap = tree.find(c => c.lessons.some(x => x.id === l.id));
+  navBox.replaceChildren(el('div', { class: 'course-nav' },
+    prev ? el('a', { class: 'btn small', href: '#/watch/' + prev.id, title: prev.title }, '‹ Bài trước') : el('span'),
+    el('a', { class: 'cn-mid', href: '#/course/' + enc(l.subject) }, '📚 ', el('b', {}, l.subject), el('small', {}, ` · ${chap?.name === NOCHAP ? '' : chap?.name + ' · '}bài ${i + 1}/${flat.length}`)),
+    next ? el('a', { class: 'btn small primary', href: '#/watch/' + next.id, title: next.title }, 'Bài tiếp ›') : el('span')));
+  sideBox.replaceChildren(el('div', { class: 'panel course-side' },
+    el('a', { href: '#/course/' + enc(l.subject) }, el('h3', {}, '📚 Khoá ' + l.subject)),
+    tree.map(c => el('details', { class: 'cs-chap', open: c === chap }, el('summary', {}, c.name, el('small', { class: 'muted' }, ` ${c.lessons.filter(x => done.has(x.id)).length}/${c.lessons.length}`)),
+      el('ol', {}, c.lessons.map(x => el('li', { class: (x.id === l.id ? 'cur ' : '') + (done.has(x.id) ? 'done' : '') },
+        el('a', { href: '#/watch/' + x.id }, done.has(x.id) ? '✓ ' : '', x.title))))))));
+}
+
+// ---------------- Xếp hạng & huy hiệu ----------------
+const BADGES = [
+  { icon: '🔥', name: 'Khởi động', desc: 'Học 3 ngày liên tiếp', goal: 3, val: r => r.max_streak },
+  { icon: '⚡', name: 'Bền bỉ', desc: 'Học 7 ngày liên tiếp', goal: 7, val: r => r.max_streak },
+  { icon: '🌋', name: 'Không ngày nghỉ', desc: 'Học 30 ngày liên tiếp', goal: 30, val: r => r.max_streak },
+  { icon: '📗', name: 'Bài đầu tiên', desc: 'Học xong 1 bài', goal: 1, val: r => r.lessons },
+  { icon: '📚', name: 'Mọt sách', desc: 'Học xong 10 bài', goal: 10, val: r => r.lessons },
+  { icon: '🎓', name: 'Học giả', desc: 'Học xong 30 bài', goal: 30, val: r => r.lessons },
+  { icon: '📝', name: 'Lần đầu đi thi', desc: 'Làm 1 đề thi thử', goal: 1, val: r => r.exams },
+  { icon: '🛡️', name: 'Chiến binh thi cử', desc: 'Làm 10 đề thi thử', goal: 10, val: r => r.exams },
+  { icon: '🎯', name: 'Thủ khoa', desc: 'Đạt từ 90% ở đề từ 10 câu', goal: 90, val: r => r.best_pct, unit: '%' },
+  { icon: '🩺', name: 'Tay nghề lâm sàng', desc: 'Đạt từ 80% ở 5 ca lâm sàng', goal: 5, val: r => r.cases_good },
+  { icon: '🏆', name: 'Top 3', desc: 'Đứng trong top 3 bảng xếp hạng', goal: 1, val: (r, rank) => rank <= 3 && r.points > 0 ? 1 : 0, hideNum: true },
+];
+const earned = (r, rank) => BADGES.filter(b => b.val(r, rank) >= b.goal);
+async function loadBoard() {
+  const rows = check(await sb.rpc('leaderboard')) || [];
+  rows.forEach((r, i) => (r.rank = i && rows[i - 1].points === r.points ? rows[i - 1].rank : i + 1));
+  return rows;
+}
+const badgeChip = (b, on, r, rank) => el('div', { class: 'badge' + (on ? ' on' : ''), title: b.desc },
+  el('span', { class: 'bi' }, b.icon), el('b', {}, b.name), el('small', {}, b.desc),
+  !on && !b.hideNum && el('small', { class: 'bp' }, `${Math.min(b.val(r, rank) || 0, b.goal)}/${b.goal}${b.unit || ''}`));
+
+async function renderRank() {
+  document.title = 'Xếp hạng · ' + CFG.SITE_NAME;
+  const rows = await loadBoard();
+  const mine = rows.find(r => r.id === me.id);
+  const top = rows.filter(r => r.points > 0).slice(0, 3);
+  const pod = (r, place) => r && el('div', { class: 'pod p' + place },
+    el('span', { class: 'medal' }, ['🥇', '🥈', '🥉'][place - 1]), avatar(r), el('b', {}, r.full_name || 'Ẩn danh'),
+    el('span', { class: 'pts' }, r.points + ' điểm'), el('small', {}, `🔥 ${r.streak} ngày`), el('div', { class: 'step' }, place));
+  app.replaceChildren(
+    pageHead('🏆 Xếp hạng', 'Tính từ bài đã học, điểm thi thử, ca lâm sàng và chuỗi ngày học.'),
+    mine && el('div', { class: 'panel my-rank' },
+      el('div', { class: 'user-cell' }, avatar(me), el('div', {}, el('b', {}, 'Hạng của bạn: ', el('span', { class: 'big-num' }, '#' + mine.rank), ` / ${rows.length}`),
+        el('div', { class: 'muted' }, `${mine.points} điểm · 🔥 chuỗi ${mine.streak} ngày (dài nhất ${mine.max_streak}) · ${mine.lessons} bài học xong · ${mine.exams} đề thi thử`))),
+      el('div', { class: 'mini-badges' }, earned(mine, mine.rank).map(b => el('span', { title: b.name + ': ' + b.desc }, b.icon)),
+        !earned(mine, mine.rank).length && el('small', { class: 'muted' }, 'Chưa có huy hiệu nào. Học một bài để nhận huy hiệu đầu tiên!'))),
+    top.length ? el('div', { class: 'podium' }, pod(top[1], 2), pod(top[0], 1), pod(top[2], 3)) : el('div', { class: 'empty' }, 'Chưa ai có điểm. Hãy là người đầu tiên!'),
+    el('div', { class: 'table-wrap' }, el('table', { class: 'rank-table' },
+      el('tr', {}, el('th', {}, 'Hạng'), el('th', {}, 'Người học'), el('th', {}, 'Điểm'), el('th', {}, 'Chuỗi ngày'), el('th', {}, 'Bài xong'), el('th', {}, 'Thi thử'), el('th', {}, 'Huy hiệu')),
+      rows.map(r => el('tr', { class: r.id === me.id ? 'me' : '' },
+        el('td', {}, el('b', {}, '#' + r.rank)),
+        el('td', {}, el('div', { class: 'user-cell' }, avatar(r), el('span', {}, r.full_name || 'Ẩn danh', r.role !== 'student' && el('small', { class: 'muted' }, ' · ' + ROLE_NAMES[r.role])))),
+        el('td', {}, el('b', {}, r.points)),
+        el('td', {}, r.streak ? `🔥 ${r.streak}` : '–'),
+        el('td', {}, r.lessons),
+        el('td', {}, r.exams ? `${r.exams} đề${r.best_pct ? ` · cao nhất ${r.best_pct}%` : ''}` : '–'),
+        el('td', { class: 'bdg' }, earned(r, r.rank).map(b => el('span', { title: b.name + ': ' + b.desc }, b.icon))))))),
+    el('div', { class: 'panel rules' }, el('h2', { style: 'margin-top:0' }, 'Cách tính điểm'),
+      el('ul', {},
+        el('li', {}, el('b', {}, '10 điểm'), ' cho mỗi bài giảng học xong (xem trên 90% video hoặc bấm "Đánh dấu đã học").'),
+        el('li', {}, el('b', {}, '1 điểm'), ' cho mỗi câu đúng ở thi thử. Mỗi ngày chỉ tính lần thi cao điểm nhất, nên thi đi thi lại không cộng thêm.'),
+        el('li', {}, el('b', {}, '5 điểm'), ' cho mỗi ngày có học (xem bài, làm trắc nghiệm, thi thử hoặc ca lâm sàng).'),
+        el('li', {}, el('b', {}, '5 điểm'), ' cho mỗi ca lâm sàng đạt từ 80%.'),
+        el('li', {}, 'Chuỗi ngày: số ngày học liên tiếp tới hôm nay hoặc hôm qua. Bỏ một ngày là chuỗi bắt đầu lại.')),
+      el('h3', {}, 'Huy hiệu'),
+      el('div', { class: 'badges' }, BADGES.map(b => badgeChip(b, mine && b.val(mine, mine.rank) >= b.goal, mine || {}, mine?.rank || 99)))));
+}
+
+async function renderMyBadges(box) {
+  try {
+    const rows = await loadBoard();
+    const r = rows.find(x => x.id === me.id);
+    if (!r || !box?.isConnected) return;
+    box.replaceChildren(el('div', { class: 'panel my-rank' },
+      el('div', { class: 'row' }, el('b', {}, `🏆 Hạng #${r.rank}/${rows.length} · ${r.points} điểm · 🔥 chuỗi ${r.streak} ngày`), el('a', { href: '#/rank' }, 'Xem bảng xếp hạng ›')),
+      el('div', { class: 'badges' }, BADGES.map(b => badgeChip(b, b.val(r, r.rank) >= b.goal, r, r.rank)))));
+  } catch { /* chưa chạy cập nhật 4 */ }
+}
+
+// ---------------- Chuông thông báo ----------------
+let bellTimer = null;
+const NOTI = {
+  published: ['🎬', 'Bài giảng mới'], live: ['🔴', 'Đang phát trực tiếp'], outline: ['📌', 'Đề cương mới chờ góp ý'],
+  atlas: ['🖼️', 'Ảnh atlas mới'], case: ['🩺', 'Ca lâm sàng mới'],
+};
+async function renderBell() {
+  const { data, error } = await sb.rpc('my_notifications');
+  const box = $('#bell');
+  if (error || !box) return;
+  const ppl = await people();
+  const items = (data || []).filter(n => n.actor !== me.id);
+  const seen = new Date(me.notif_seen_at || 0);
+  const unread = items.filter(n => new Date(n.at) > seen);
+  const link = n => n.kind === 'atlas' ? '#/atlas/' + n.id : n.kind === 'case' ? '#/case/' + n.id : '#/watch/' + n.id;
+  const info = n => NOTI[n.kind === 'lecture' ? n.status : n.kind] || NOTI.published;
+  const btn = el('button', { type: 'button', class: 'bell-btn', title: 'Thông báo', 'aria-label': 'Thông báo' }, '🔔',
+    unread.length > 0 && el('span', { class: 'bell-n' }, unread.length > 9 ? '9+' : unread.length));
+  const panel = el('div', { class: 'bell-panel', hidden: true },
+    el('div', { class: 'bp-h' }, el('b', {}, 'Thông báo'), el('small', { class: 'muted' }, unread.length ? `${unread.length} mới` : 'Bạn đã xem hết')),
+    items.length ? el('div', { class: 'bp-list' }, items.slice(0, 20).map(n => el('a', { class: 'bp-item' + (new Date(n.at) > seen ? ' new' : ''), href: link(n) },
+      el('span', { class: 'bp-ic' }, info(n)[0]),
+      el('div', {}, el('small', { class: 'bp-k' }, info(n)[1]), el('b', {}, n.title),
+        el('small', { class: 'muted' }, [ppl[n.actor]?.full_name, n.subject, timeAgo(n.at)].filter(Boolean).join(' · '))))))
+      : el('p', { class: 'muted', style: 'padding:14px' }, 'Chưa có thông báo nào.'));
+  btn.onclick = e => {
+    e.stopPropagation();
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden && unread.length) {
+      sb.rpc('mark_notif_seen').then(() => {});
+      me.notif_seen_at = new Date().toISOString();
+      btn.querySelector('.bell-n')?.remove();
+    }
+  };
+  box.replaceChildren(btn, panel);
+  document.title = document.title.replace(/^\(\d+\+?\) /, '');
+  if (!bellTimer) {
+    bellTimer = setInterval(() => { if ($('.bell-panel')?.hidden !== false) renderBell(); }, 120000);
+    document.addEventListener('click', e => { const p = $('.bell-panel'); if (p && !p.contains(e.target)) p.hidden = true; });
+  }
+}
+
+// ---------------- Thống kê cho quản trị ----------------
+async function renderAdminStats() {
+  const tabs = el('div', { class: 'tabs' },
+    el('a', { href: '#/admin/pending', class: 'btn' }, 'Chờ duyệt'),
+    el('a', { href: '#/admin/all', class: 'btn' }, 'Thành viên'),
+    el('a', { href: '#/admin/stats', class: 'btn primary' }, '📊 Thống kê'));
+  const { data: st, error } = await sb.rpc('admin_stats');
+  if (error || !st) {
+    app.replaceChildren(el('h1', {}, '⚙ Quản trị'), tabs, el('div', { class: 'empty' }, 'Chưa xem được thống kê. Hãy chạy tệp capnhat-4.sql trong Supabase rồi tải lại trang.', el('br'), el('small', { class: 'muted' }, error?.message || '')));
+    return;
+  }
+  const T = st.totals;
+  const pctTxt = v => v == null ? '–' : v + '%';
+  const tile = (label, value, sub) => el('div', { class: 'tile' }, el('small', {}, label), el('b', {}, value), sub && el('span', { class: 'muted' }, sub));
+  const max = Math.max(1, ...st.daily.map(d => d.users));
+  const peak = st.daily.reduce((a, d) => (d.users > a.users ? d : a), st.daily[0] || { users: 0 });
+  const dm = iso => { const [, m, d] = String(iso).split('-'); return `${d}/${m}`; };
+  const chart = el('div', { class: 'chart', role: 'img', 'aria-label': 'Số người học mỗi ngày trong 14 ngày qua' },
+    st.daily.map((d, i) => el('div', { class: 'cb', title: `${dm(d.day)}: ${d.users} người học` },
+      el('span', { class: 'cv' }, (i === st.daily.length - 1 || (d === peak && d.users > 0)) ? d.users : ''),
+      el('div', { class: 'cbar', style: `height:${d.users / max * 100}%` }),
+      el('small', {}, i % 2 === st.daily.length % 2 ? dm(d.day) : ''))));
+  const lecRows = st.lectures.map(l => {
+    const tr = el('tr', {},
+      el('td', {}, el('a', { href: '#/watch/' + l.id }, l.title), el('div', {}, el('small', { class: 'muted' }, l.subject))),
+      el('td', {}, l.views), el('td', {}, `${l.done} / ${l.started}`), el('td', {}, l.rating ? '★ ' + l.rating : '–'), el('td', {}, pctTxt(l.quiz_avg)),
+      el('td', {}, el('button', { class: 'btn ghost small', onclick: async e => {
+        const b = e.target;
+        if (tr.nextSibling?.classList?.contains('sub')) { tr.nextSibling.remove(); b.textContent = 'Ai đã học ›'; return; }
+        b.disabled = true;
+        const { data: ls, error: e2 } = await sb.rpc('admin_lecture_learners', { p_lecture: l.id });
+        b.disabled = false; b.textContent = 'Thu gọn';
+        tr.after(el('tr', { class: 'sub' }, el('td', { colspan: 6 }, e2 ? e2.message : ls?.length
+          ? el('div', { class: 'learners' }, ls.map(x => el('div', {}, x.completed ? '✅ ' : '▶ ', el('b', {}, x.full_name || x.email),
+              el('small', { class: 'muted' }, ` · ${x.completed ? 'đã học xong' : 'đang xem tới ' + hms(x.last_position)} · ${fmtTime(x.updated_at)}${x.quiz_best ? ' · trắc nghiệm ' + x.quiz_best : ''}`))))
+          : el('span', { class: 'muted' }, 'Chưa ai học bài này.'))));
+      } }, 'Ai đã học ›')));
+    return tr;
+  });
+  const userRows = st.users.map(u => el('tr', {},
+    el('td', {}, el('div', { class: 'user-cell' }, avatar(u), el('div', {}, el('div', {}, u.full_name || '(chưa có tên)'), el('small', { class: 'muted' }, u.email)))),
+    el('td', {}, `${u.done}/${T.lectures}`), el('td', {}, u.days), el('td', {}, u.last_day ? fmtDate(u.last_day) : '–'),
+    el('td', {}, u.exams ? `${u.exams} đề · TB ${pctTxt(u.exam_avg)}` : '–'), el('td', {}, pctTxt(u.quiz_avg))));
+  app.replaceChildren(el('h1', {}, '⚙ Quản trị'), tabs,
+    el('div', { class: 'tiles' },
+      tile('Thành viên', T.members, T.pending ? `${T.pending} chờ duyệt` : null),
+      tile('Học hôm nay', T.active_today, `${T.active7} người trong 7 ngày`),
+      tile('Lượt xem', T.views, `${T.lectures} bài có video`),
+      tile('Lượt học xong', T.completions),
+      tile('Điểm thi thử TB', pctTxt(T.exam_avg), `${T.exams} lượt thi`),
+      tile('Điểm trắc nghiệm TB', pctTxt(T.quiz_avg))),
+    el('div', { class: 'panel' }, el('h2', { style: 'margin-top:0' }, 'Số người học mỗi ngày'), el('p', { class: 'muted', style: 'margin-top:-6px' }, '14 ngày gần nhất. Rê chuột lên cột để xem số.'), chart),
+    el('h2', {}, 'Bài giảng (xem nhiều nhất trước)'),
+    el('div', { class: 'table-wrap' }, el('table', {}, el('tr', {}, el('th', {}, 'Bài giảng'), el('th', {}, 'Lượt xem'), el('th', {}, 'Học xong / đã mở'), el('th', {}, 'Sao'), el('th', {}, 'Trắc nghiệm TB'), el('th', {}, '')), lecRows)),
+    el('h2', {}, 'Học viên'),
+    el('div', { class: 'table-wrap' }, el('table', {}, el('tr', {}, el('th', {}, 'Người học'), el('th', {}, 'Bài xong'), el('th', {}, 'Số ngày học'), el('th', {}, 'Học gần nhất'), el('th', {}, 'Thi thử'), el('th', {}, 'Trắc nghiệm TB')), userRows)));
+}
+
 // ---------------- Định tuyến ----------------
 async function route() {
   if (!me || !['student', 'teacher', 'admin'].includes(me.role)) return;
   const [, page, arg] = location.hash.split('/');
   window.scrollTo(0, 0);
   try {
-    if (page === 'watch' && arg) await renderWatch(arg);
+    if (page === 'watch' && arg) { const t = Number(location.hash.split('/')[3]); await renderWatch(arg, Number.isFinite(t) && location.hash.split('/')[3] ? t : null); }
+    else if (page === 'courses') await renderCourses();
+    else if (page === 'course' && arg) await renderCourse(decodeURIComponent(arg));
+    else if (page === 'rank') await renderRank();
     else if (page === 'upload') await renderEditor(null);
     else if (page === 'edit' && arg) await renderEditor(arg, location.hash.split('/')[3]);
     else if (page === 'admin') await renderAdmin(arg || 'pending');
